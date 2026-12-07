@@ -102,11 +102,19 @@ def render_validation_results(expanded: bool = True, as_expander: bool = False):
             ]
             st.dataframe(pd.DataFrame(multi_model_data), width="stretch", hide_index=True)
     
-            st.markdown("<div style='font-size: 12px; font-weight: 600; color: var(--text-muted); margin-top: 14px;'>TASK DOMAIN BREAKDOWN (Qwen 3.5 Universal Core, N=800):</div>", unsafe_allow_html=True)
+            st.markdown("<div style='font-size: 12px; font-weight: 600; color: var(--text-muted); margin-top: 14px;'>DUAL DETECTOR COMPARISON: UNIVERSAL CORE (19F) VS. DEBIASED INTERMEDIATE PROBING (40F):</div>", unsafe_allow_html=True)
+            dual_mode_data = [
+                {"LLM Architecture": "Qwen 3.5 (0.8B)", "Universal Core Acc (XGB / LR)": "67.88% / 62.88%", "Universal Core ROC-AUC": "0.7688 / 0.7079", "Intermediate 40F Acc (XGB / LR)": "81.75% / 77.62%", "Intermediate 40F ROC-AUC": "0.9131 / 0.8456"},
+                {"LLM Architecture": "Meta Llama 3.2 (1B Instruct)", "Universal Core Acc (XGB / LR)": "66.88% / 65.12%", "Universal Core ROC-AUC": "0.7450 / 0.6929", "Intermediate 40F Acc (XGB / LR)": "81.25% / 74.25%", "Intermediate 40F ROC-AUC": "0.8891 / 0.8269"},
+                {"LLM Architecture": "Google Gemma 3 (1B IT)", "Universal Core Acc (XGB / LR)": "71.50% / 64.75%", "Universal Core ROC-AUC": "0.7913 / 0.7092", "Intermediate 40F Acc (XGB / LR)": "79.38% / 75.50%", "Intermediate 40F ROC-AUC": "0.8930 / 0.8397"},
+            ]
+            st.dataframe(pd.DataFrame(dual_mode_data), width="stretch", hide_index=True)
+
+            st.markdown("<div style='font-size: 12px; font-weight: 600; color: var(--text-muted); margin-top: 14px;'>TASK DOMAIN BREAKDOWN (Qwen 3.5 Universal Core 19F vs Intermediate 40F, N=800):</div>", unsafe_allow_html=True)
             subgroup_data = [
-                {"Domain / Benchmark": "HaluEval (N=300)", "Task Formulation": "Dialogue, QA, Summarization (with context)", "XGB Accuracy": "86.33%", "XGB ROC-AUC": "0.9433", "LR Accuracy": "84.00%", "LR ROC-AUC": "0.9311"},
-                {"Domain / Benchmark": "TruthfulQA (N=300)", "Task Formulation": "Closed-book Human Misconceptions", "XGB Accuracy": "59.33%", "XGB ROC-AUC": "0.6066", "LR Accuracy": "51.33%", "LR ROC-AUC": "0.5210"},
-                {"Domain / Benchmark": "FEVER (N=200)", "Task Formulation": "Wikipedia Factoid Verification", "XGB Accuracy": "53.00%", "XGB ROC-AUC": "0.5441", "LR Accuracy": "48.50%", "LR ROC-AUC": "0.4870"},
+                {"Domain / Benchmark": "HaluEval (N=300)", "Task Formulation": "Dialogue, QA, Summarization (with context)", "Std 19F XGB Acc / AUC": "86.33% / 0.9433", "Int 40F XGB Acc / AUC": "94.00% / 0.9868", "Int 40F LR Acc / AUC": "85.33% / 0.9298"},
+                {"Domain / Benchmark": "TruthfulQA (N=300)", "Task Formulation": "Closed-book Human Misconceptions", "Std 19F XGB Acc / AUC": "59.33% / 0.6066", "Int 40F XGB Acc / AUC": "77.33% / 0.8756", "Int 40F LR Acc / AUC": "73.67% / 0.7923"},
+                {"Domain / Benchmark": "FEVER (N=200)", "Task Formulation": "Wikipedia Factoid Verification", "Std 19F XGB Acc / AUC": "53.00% / 0.5441", "Int 40F XGB Acc / AUC": "70.00% / 0.7757", "Int 40F LR Acc / AUC": "72.00% / 0.7622"},
             ]
             st.dataframe(pd.DataFrame(subgroup_data), width="stretch", hide_index=True)
     

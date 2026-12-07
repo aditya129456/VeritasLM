@@ -109,7 +109,7 @@ def render_benchmark_mode(
                         MODEL POOL: {total_models_available} ENGINES
                     </span>
                     <span class="config-chip" title="Feature extraction taxonomy dimension">
-                        {"DETECTOR: INTERMEDIATE PROBING (92F)" if use_intermediate_probing else "TAXONOMY: 19-FEATURE CORE"}
+                        {"DETECTOR: INTERMEDIATE PROBING (40F)" if use_intermediate_probing else "TAXONOMY: 19-FEATURE CORE"}
                     </span>
                     <span class="config-chip" title="Active decision thresholds">
                         RISK THRESHOLDS: &lt;{threshold_low}% / &ge;{threshold_high}%
@@ -432,6 +432,7 @@ def render_benchmark_mode(
                     threshold_low=float(threshold_low),
                     threshold_high=float(threshold_high),
                     is_evidence_mode=is_evidence_mode,
+                    probing_mode="intermediate" if use_intermediate_probing else "standard",
                 )
             except Exception:
                 logger.exception("Failed to record benchmark activity into session audit history")
@@ -446,7 +447,7 @@ def render_benchmark_mode(
     bm_results = st.session_state.get("bm_results")
 
     if not bm_results:
-        _render_bm_idle_view()
+        _render_bm_idle_view(use_intermediate_probing=use_intermediate_probing)
     else:
         _render_bm_comparison_dashboard(
             bm_results=bm_results,
@@ -462,19 +463,21 @@ def render_benchmark_mode(
 # Helper: Idle State View
 # ==============================================================================
 
-def _render_bm_idle_view():
+def _render_bm_idle_view(use_intermediate_probing: bool = False):
     """
     Render clean system readiness overview when no benchmark has been executed yet.
     """
+    mode_tag = "40-FEATURE INTERMEDIATE PROBING" if use_intermediate_probing else "19-FEATURE UNIVERSAL CORE"
     st.markdown("<hr style='margin: 24px 0 18px 0;'>", unsafe_allow_html=True)
     st.markdown('<div class="section-kicker">BENCHMARK MODE · SYSTEM READY</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-title">Multi-Model Hallucination Observability</div>', unsafe_allow_html=True)
 
     st.markdown(
-        """
+        f"""
         <div class="ready-overview-card">
             <div style="font-size: 13.5px; color: var(--text-secondary); margin-bottom: 16px; line-height: 1.6;">
-                Benchmark Mode extends the VeritasLM detection engine to evaluate multiple LLM architectures side-by-side.
+                Benchmark Mode extends the VeritasLM detection engine to evaluate multiple LLM architectures side-by-side
+                using the active <strong>{mode_tag}</strong> detector.
                 By feeding identical queries across models and intercepting forward-pass logits, stochastic consistency,
                 and cross-encoder agreements, you can directly compare factual reliability, calibration boundaries, and hallucination propensity.
             </div>
@@ -712,8 +715,11 @@ def _render_bm_comparison_dashboard(
 
     comp_table = []
     for r in summary_rows:
+        raw_r = r.get("raw_res", {})
+        p_mode = "Intermediate (40F)" if raw_r.get("probing_mode") == "intermediate" else "Universal Core (19F)"
         comp_table.append({
             "Engine": r["model_name"],
+            "Detector Mode": p_mode,
             "Risk Verdict": r["tier_str"],
             "Combined Risk (%)": f"{r['comb_pct']:.2f}%",
             "Confidence (%)": f"{r['conf_pct']:.1f}%",
@@ -769,11 +775,14 @@ def _render_bm_comparison_dashboard(
 
     for idx, r in enumerate(summary_rows):
         res = r["raw_res"]
+        is_inter_res = (res.get("probing_mode") == "intermediate")
+        inter_feats_res = res.get("intermediate_features") or {}
+        feat_count = len(UNIVERSAL_CORE_FEATURES) + len(inter_feats_res) if is_inter_res else len(UNIVERSAL_CORE_FEATURES)
         with model_tabs[idx]:
             sub_tabs = st.tabs([
                 "Token Uncertainty Heatmap",
                 "Tree SHAP Feature Attributions",
-                "19-Feature Vector",
+                f"{feat_count}-Feature Vector",
                 "Latency Profiler",
                 "Self-Consistency Rollouts",
             ])
@@ -874,16 +883,25 @@ def _render_bm_comparison_dashboard(
                 else:
                     st.info("No feature attributions available.")
 
-            # Sub-Tab 3: 19-Feature Vector
+            # Sub-Tab 3: Feature Vector (19 Core + optional 21 Intermediate)
             with sub_tabs[2]:
                 f_vec = res.get("feature_vector", {})
                 vec_data = []
                 for f_idx, feat in enumerate(UNIVERSAL_CORE_FEATURES, 1):
                     vec_data.append({
                         "#": f_idx,
+                        "Group": "Universal Core",
                         "Feature": feat,
                         "Value": f"{f_vec.get(feat, 0.0):.6f}",
                     })
+                if is_inter_res and inter_feats_res:
+                    for offset, (feat, val) in enumerate(inter_feats_res.items(), len(UNIVERSAL_CORE_FEATURES) + 1):
+                        vec_data.append({
+                            "#": offset,
+                            "Group": "Intermediate Probing",
+                            "Feature": feat,
+                            "Value": f"{float(val):.6f}",
+                        })
                 st.dataframe(pd.DataFrame(vec_data), width="stretch", hide_index=True)
 
             # Sub-Tab 4: Latency Profiler
@@ -929,8 +947,10 @@ def _render_bm_comparison_dashboard(
 
     with exp_col1:
         # Full JSON telemetry export
+        any_inter = any(r.get("probing_mode") == "intermediate" for r in valid_results.values())
         export_payload = {
             "benchmark_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "detector_mode": "intermediate" if any_inter else "standard",
             "prompt": prompt_ran,
             "context": context_ran,
             "models_evaluated": list(valid_results.keys()),

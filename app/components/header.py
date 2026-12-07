@@ -56,7 +56,7 @@ def render_header(
     )
 
     taxonomy_chip = (
-        "DETECTOR: INTERMEDIATE PROBING (92F)"
+        "DETECTOR: INTERMEDIATE PROBING (40F)"
         if use_intermediate_probing
         else "TAXONOMY: 19-FEATURE CORE"
     )

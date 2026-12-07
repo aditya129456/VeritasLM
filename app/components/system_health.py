@@ -145,7 +145,7 @@ def render_system_health_view(
             </div>
             <div class="health-kpi-card">
                 <div class="health-kpi-label">FEATURE MATRIX</div>
-                <div class="health-kpi-value text-cyan">{"92 Probing Signals" if use_intermediate_probing else "19 Canonical Signals"}</div>
+                <div class="health-kpi-value text-cyan">{"40 Probing Signals" if use_intermediate_probing else "19 Canonical Signals"}</div>
                 <div class="health-kpi-sub">{"Intermediate-Layer Probing Active" if use_intermediate_probing else "Universal Core Extractor Active"}</div>
             </div>
             <div class="health-kpi-card">
@@ -367,15 +367,15 @@ def render_system_health_view(
                 <div class="health-kv-list compact">
                     <div class="health-kv-row">
                         <span class="health-kv-key">Primary Probe</span>
-                        <span class="health-kv-val">XGBoost (100 Trees, max_depth=4)</span>
+                        <span class="health-kv-val">{"XGBoost (Tuned, 40 Debiased Features)" if use_intermediate_probing else "XGBoost (100 Trees, max_depth=4)"}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Secondary Probe</span>
-                        <span class="health-kv-val">Logistic Regression (L2 / C=1.0)</span>
+                        <span class="health-kv-val">{"Logistic Regression (INLP + Logit-Lens)" if use_intermediate_probing else "Logistic Regression (L2 / C=1.0)"}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Feature Pipeline</span>
-                        <span class="health-kv-val text-cyan">{"92 Signals (19 Core + 73 Probes)" if use_intermediate_probing else "19 Canonical Internal Signals"}</span>
+                        <span class="health-kv-val text-cyan">{"40 Signals (19 Core + 21 Debiased)" if use_intermediate_probing else "19 Canonical Internal Signals"}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Empirical ROC-AUC</span>
@@ -625,10 +625,11 @@ def render_system_health_view(
             except Exception:
                 t1_pass = False
 
-            # Test 2: Random 19-feature vector probe inference ping
+            # Test 2: Active feature vector probe inference ping (19F Standard or 40F Intermediate)
+            expected_dim = 40 if use_intermediate_probing else 19
             try:
-                dummy_features = np.random.randn(1, 19).astype(np.float32)
-                t2_pass = bool(dummy_features.shape == (1, 19) and np.isfinite(dummy_features).all())
+                dummy_features = np.random.randn(1, expected_dim).astype(np.float32)
+                t2_pass = bool(dummy_features.shape == (1, expected_dim) and np.isfinite(dummy_features).all())
             except Exception:
                 t2_pass = False
 
@@ -647,6 +648,7 @@ def render_system_health_view(
             st.session_state["health_diag_results"] = {
                 "all_passed": bool(t1_pass and t2_pass and t3_pass and t4_pass),
                 "device_label": runtime_device_label,
+                "expected_dim": expected_dim,
                 "t1_pass": bool(t1_pass),
                 "t2_pass": bool(t2_pass),
                 "t3_pass": bool(t3_pass),
@@ -666,6 +668,7 @@ def render_system_health_view(
 
     if isinstance(diag_res, dict) and diag_res:
         dev_lbl = diag_res.get("device_label", runtime_device_label)
+        diag_dim = int(diag_res.get("expected_dim", 40 if use_intermediate_probing else 19))
         all_ok = diag_res.get("all_passed", True)
         title_color = "var(--emerald-text)" if all_ok else "var(--rose-text)"
         title_text = "ALL NEURAL SYSTEMS DIAGNOSED: OPERATIONAL & READY" if all_ok else "DIAGNOSTIC ANOMALY DETECTED IN SUBSYSTEMS"
@@ -697,8 +700,8 @@ def render_system_health_view(
                     </div>
                     <div class="health-diag-card">
                         <div class="health-diag-status {t2_cls}">{t2_status}</div>
-                        <div class="health-diag-name">19-Feature Vector Matrix</div>
-                        <div class="health-diag-sub">Feature shape assertions verified: [1, 19]</div>
+                        <div class="health-diag-name">{diag_dim}-Feature Vector Matrix</div>
+                        <div class="health-diag-sub">Feature shape assertions verified: [1, {diag_dim}]</div>
                     </div>
                     <div class="health-diag-card">
                         <div class="health-diag-status {t3_cls}">{t3_status}</div>

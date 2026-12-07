@@ -142,6 +142,11 @@ def record_detector_activity(
 
     record_id = f"REC-{len(st.session_state.get('history', [])) + 1:03d}-{uuid.uuid4().hex[:4].upper()}"
 
+    probing_mode = "intermediate" if str(result.get("probing_mode", "standard")).lower() == "intermediate" else "standard"
+    detector_label = "Intermediate Probing (40F)" if probing_mode == "intermediate" else "Universal Core (19F)"
+    core_len = len(result.get("feature_vector", []) or [])
+    inter_len = len(result.get("intermediate_features", {}) or {}) if probing_mode == "intermediate" else 0
+
     record: Dict[str, Any] = {
         "id": record_id,
         "session_id": session_id,
@@ -181,9 +186,11 @@ def record_detector_activity(
             "confidence_pct": conf_pct,
             "generated_response": generated_text,
             "risk_level": result.get("risk_level", tier.upper().replace(" ", "_")),
+            "probing_mode": probing_mode,
         },
         "model": model_name,
-        "probing_mode": result.get("probing_mode", "standard"),
+        "probing_mode": probing_mode,
+        "detector_label": detector_label,
         "tier": tier,
         "time": now.strftime("%I:%M %p"),
         "internal_signals": internal_signals,
@@ -193,7 +200,7 @@ def record_detector_activity(
             "tokens": num_tokens,
             "perplexity": round(perplexity, 2),
             "mean_entropy": round(mean_entropy, 3),
-            "feature_vector_len": len(result.get("feature_vector", []) or []),
+            "feature_vector_len": core_len + inter_len,
         },
     }
 
@@ -217,6 +224,7 @@ def record_benchmark_activity(
     threshold_low: float = 35.0,
     threshold_high: float = 65.0,
     is_evidence_mode: bool = False,
+    probing_mode: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Record a multi-model benchmark evaluation suite into the current session's history as a single unified card.
@@ -268,8 +276,11 @@ def record_benchmark_activity(
         risk_values.append(comb_risk_pct)
         conf_values.append(conf_pct)
 
+        m_mode = "intermediate" if str(res.get("probing_mode") or probing_mode or "standard").lower() == "intermediate" else "standard"
         model_summaries.append({
             "model_name": m_name,
+            "probing_mode": m_mode,
+            "detector_label": "Intermediate Probing (40F)" if m_mode == "intermediate" else "Universal Core (19F)",
             "tier": m_tier,
             "tier_color": m_tier_color,
             "combined_risk_pct": comb_risk_pct,
@@ -304,6 +315,13 @@ def record_benchmark_activity(
         overall_tier = "Indeterminate"
         overall_tier_color = "amber"
 
+    resolved_mode = (
+        "intermediate"
+        if str(probing_mode or (model_summaries[0].get("probing_mode") if model_summaries else "standard")).lower() == "intermediate"
+        else "standard"
+    )
+    resolved_det_label = "Intermediate Probing (40F)" if resolved_mode == "intermediate" else "Universal Core (19F)"
+
     record_id = f"BM-{len(st.session_state.get('history', [])) + 1:03d}-{uuid.uuid4().hex[:4].upper()}"
 
     record: Dict[str, Any] = {
@@ -324,6 +342,8 @@ def record_benchmark_activity(
         "full_context": clean_context,
         "model": f"Benchmark ({len(models_list)} Models)",
         "models": models_list,
+        "probing_mode": resolved_mode,
+        "detector_label": resolved_det_label,
         "model_summaries": model_summaries,
         "best_model": best_model_name,
         "best_model_risk": best_model_risk,
@@ -377,6 +397,8 @@ def get_session_analytics() -> Dict[str, Any]:
             "faithful_count": 0,
             "high_risk_count": 0,
             "indeterminate_count": 0,
+            "standard_count": 0,
+            "intermediate_count": 0,
             "faithful_pct": 0.0,
             "high_risk_pct": 0.0,
             "avg_risk_pct": 0.0,
@@ -387,6 +409,8 @@ def get_session_analytics() -> Dict[str, Any]:
     faithful_cnt = sum(1 for r in history if r.get("tier") == "Faithful")
     high_risk_cnt = sum(1 for r in history if r.get("tier") == "High Risk")
     indet_cnt = total - faithful_cnt - high_risk_cnt
+    inter_cnt = sum(1 for r in history if str(r.get("probing_mode", "standard")).lower() == "intermediate")
+    std_cnt = total - inter_cnt
 
     avg_risk = sum(float(r.get("risk_pct", 0.0)) for r in history) / total
     avg_conf = sum(float(r.get("confidence_score", 75.0)) for r in history) / total
@@ -403,6 +427,8 @@ def get_session_analytics() -> Dict[str, Any]:
         "faithful_count": faithful_cnt,
         "high_risk_count": high_risk_cnt,
         "indeterminate_count": indet_cnt,
+        "standard_count": std_cnt,
+        "intermediate_count": inter_cnt,
         "faithful_pct": round((faithful_cnt / total) * 100.0, 1),
         "high_risk_pct": round((high_risk_cnt / total) * 100.0, 1),
         "avg_risk_pct": round(avg_risk, 1),
@@ -465,6 +491,7 @@ def export_history_to_csv() -> str:
         "Session ID",
         "Timestamp",
         "Model",
+        "Detector Mode",
         "Prompt",
         "Context",
         "Tier",
@@ -481,12 +508,17 @@ def export_history_to_csv() -> str:
         input_data = r.get("input", {})
         result_data = r.get("result", {})
         telemetry = r.get("telemetry", {})
+        mode_slug = str(r.get("probing_mode", "standard")).lower()
+        det_label = r.get("detector_label") or (
+            "Intermediate Probing (40F)" if mode_slug == "intermediate" else "Universal Core (19F)"
+        )
 
         writer.writerow([
             r.get("id", ""),
             r.get("session_id", ""),
             r.get("timestamp", r.get("time", "")),
             r.get("model", ""),
+            det_label,
             input_data.get("prompt", r.get("full_prompt", r.get("prompt", ""))),
             input_data.get("context", r.get("full_context", "")),
             r.get("tier", ""),

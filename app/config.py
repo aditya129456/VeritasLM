@@ -30,10 +30,10 @@ DETECTOR_MODEL_TYPES = [
     {
         "slug": "intermediate",
         "label": "Intermediate Probing",
-        "short_label": "92-FEATURE PROBING",
+        "short_label": "40-FEATURE PROBING",
         "icon": ":material/neurology:",
-        "meta": "92 features · Logit-Lens + Layer Probes",
-        "help": "Intermediate-layer probing detector fusing the 19 Universal Core signals with 73 hidden-state and logit-lens features.",
+        "meta": "40 features · Debiased Probes + Logit-Lens",
+        "help": "Intermediate-layer probing detector fusing the 19 Universal Core signals with 21 surface-debiased hidden-state probe and relative logit-lens features.",
     },
 ]
 
@@ -48,37 +48,95 @@ def get_detector_mode_specs(detector_type: str) -> dict:
     return DETECTOR_MODEL_TYPES[0]
 
 
-def get_model_specs(model_name: str):
+def format_detector_mode_label(probing_mode: str = "standard") -> dict:
+    """Return canonical badge & display labels for a record's probing_mode ('standard' or 'intermediate')."""
+    mode = "intermediate" if str(probing_mode).lower() == "intermediate" else "standard"
+    if mode == "intermediate":
+        return {
+            "slug": "intermediate",
+            "label": "Intermediate Probing (40F)",
+            "short_tag": "40F PROBING",
+            "badge_class": "live-badge-cyan",
+            "feature_count": 40,
+        }
+    return {
+        "slug": "standard",
+        "label": "Universal Core (19F)",
+        "short_tag": "19F CORE",
+        "badge_class": "live-badge-zinc",
+        "feature_count": 19,
+    }
+
+
+def get_model_specs(model_name: str, detector_type: str = "standard"):
     """
-    Retrieve architecture and empirical holdout benchmark metrics for a model.
+    Retrieve architecture and empirical holdout benchmark metrics for a model
+    and detector type ('standard' or 'intermediate').
     """
+    is_inter = (str(detector_type).lower() == "intermediate")
     if "Llama" in model_name:
+        metrics = (
+            {
+                "roc_val": "0.8891 (XGB) / 0.8269 (LR)",
+                "pr_val": "0.8754 (XGB) / 0.8035 (LR)",
+                "acc_val": "81.25% (XGB)",
+                "ece_val": "0.0476",
+            }
+            if is_inter
+            else {
+                "roc_val": "0.7450 (XGB) / 0.6929 (LR)",
+                "pr_val": "0.7492 (XGB) / 0.6681 (LR)",
+                "acc_val": "66.88% (XGB)",
+                "ece_val": "0.0392",
+            }
+        )
         return {
             "p_count": "1.23 B",
-            "roc_val": "0.7450 (XGB) / 0.6929 (LR)",
-            "pr_val": "0.7492 (XGB) / 0.6681 (LR)",
-            "acc_val": "66.88% (XGB)",
-            "ece_val": "0.0392",
+            **metrics,
             "arch": "LlamaForCausalLM (32 Layers, GQA)",
             "ctx_len": "128k Tokens (RoPE)",
         }
     elif "Gemma" in model_name:
+        metrics = (
+            {
+                "roc_val": "0.8930 (XGB) / 0.8397 (LR)",
+                "pr_val": "0.8806 (XGB) / 0.8227 (LR)",
+                "acc_val": "79.38% (XGB)",
+                "ece_val": "0.0417",
+            }
+            if is_inter
+            else {
+                "roc_val": "0.7913 (XGB) / 0.7092 (LR)",
+                "pr_val": "0.7914 (XGB) / 0.7054 (LR)",
+                "acc_val": "71.50% (XGB)",
+                "ece_val": "0.0410",
+            }
+        )
         return {
             "p_count": "1.00 B",
-            "roc_val": "0.7913 (XGB) / 0.7092 (LR)",
-            "pr_val": "0.7914 (XGB) / 0.7054 (LR)",
-            "acc_val": "71.50% (XGB)",
-            "ece_val": "0.0410",
+            **metrics,
             "arch": "Gemma3ForCausalLM (GeGLU, RMSNorm)",
             "ctx_len": "32k Tokens",
         }
     else:
+        metrics = (
+            {
+                "roc_val": "0.9131 (XGB) / 0.8456 (LR)",
+                "pr_val": "0.9101 (XGB) / 0.8371 (LR)",
+                "acc_val": "81.75% (XGB)",
+                "ece_val": "0.0554",
+            }
+            if is_inter
+            else {
+                "roc_val": "0.7688 (XGB) / 0.7079 (LR)",
+                "pr_val": "0.7795 (XGB) / 0.7124 (LR)",
+                "acc_val": "67.88% (XGB)",
+                "ece_val": "0.0341",
+            }
+        )
         return {
             "p_count": "0.80 B",
-            "roc_val": "0.7688 (XGB) / 0.7079 (LR)",
-            "pr_val": "0.7795 (XGB) / 0.7124 (LR)",
-            "acc_val": "67.88% (XGB)",
-            "ece_val": "0.0341",
+            **metrics,
             "arch": "Qwen3_5ForConditionalGeneration (24 Layers, SwiGLU)",
             "ctx_len": "32k Tokens",
         }

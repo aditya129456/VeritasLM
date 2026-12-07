@@ -18,21 +18,27 @@ from app.inference import UNIVERSAL_CORE_FEATURES
 from app.session import calculate_confidence_score
 
 
-def render_idle_overview():
+def render_idle_overview(use_intermediate_probing: bool = False):
     """
     Render clean, professional system readiness dashboard when no query has been run yet.
-    Highlights the three primary defense pillars and calibration proof without visual clutter.
+    Highlights the primary defense pillars and active detector mode without visual clutter.
     """
     st.markdown("<hr style='margin: 24px 0 18px 0;'>", unsafe_allow_html=True)
     st.markdown('<div class="section-kicker">SYSTEM STATUS · READY FOR ANALYSIS</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-title">Hallucination Defense Architecture Overview</div>', unsafe_allow_html=True)
 
+    lead_desc = (
+        "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. "
+        "Active mode fuses the <strong>19 Universal Core</strong> features with <strong>21 debiased intermediate-layer &amp; relative logit-lens features</strong> (40 features total)."
+        if use_intermediate_probing
+        else "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. Three complementary defense channels compute a unified 19-dimensional signal vector calibrated against 4,000 multi-domain benchmarks."
+    )
+
     st.markdown(
-        """
+        f"""
         <div class="ready-overview-card">
             <div style="font-size: 13.5px; color: var(--text-secondary); margin-bottom: 16px; line-height: 1.6;">
-                VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline.
-                Three complementary defense channels compute a unified 19-dimensional signal vector calibrated against 4,000 multi-domain benchmarks.
+                {lead_desc}
             </div>
             <div class="pillar-grid">
                 <div class="pillar-card">
@@ -97,14 +103,18 @@ def render_dashboard(
     threshold_low: int,
     threshold_high: int,
     is_evidence_mode: bool = False,
+    use_intermediate_probing: Optional[bool] = None,
 ):
     """
     Render Observability Telemetry & Neural Risk HUD Dashboard.
     When idle, shows system readiness. When executed, puts critical summary
     (Generation Output & Primary Verdict HUD) first, followed by organized tabbed inspectors.
     """
+    if use_intermediate_probing is None:
+        use_intermediate_probing = (st.session_state.get("detector_model_type", "standard") == "intermediate")
+
     if res is None:
-        render_idle_overview()
+        render_idle_overview(use_intermediate_probing=bool(use_intermediate_probing))
         return
 
     st.markdown("<hr style='margin: 24px 0 16px 0;'>", unsafe_allow_html=True)
@@ -776,19 +786,22 @@ def render_dashboard(
         export_fmt = st.session_state.get("pref_export_format", "JSON (AST & Logits)")
 
         with export_col1:
+            export_row = {
+                "prompt": eval_prompt,
+                "generated_response": res["generated_response"],
+                "probing_mode": res.get("probing_mode", "standard"),
+                "combined_probability": combined_prob,
+                "combined_risk_pct": combined_pct,
+                "confidence_score": conf_pct,
+                "xgb_probability": xgb_prob,
+                "lr_probability": lr_prob,
+                "risk_tier": current_tier,
+                "model_id": active_model_id,
+                **res["feature_vector"],
+                **(inter_features if is_intermediate and inter_features else {}),
+            }
             if "CSV" in export_fmt:
-                export_df = pd.DataFrame([{
-                    "prompt": eval_prompt,
-                    "generated_response": res["generated_response"],
-                    "combined_probability": combined_prob,
-                    "combined_risk_pct": combined_pct,
-                    "confidence_score": conf_pct,
-                    "xgb_probability": xgb_prob,
-                    "lr_probability": lr_prob,
-                    "risk_tier": current_tier,
-                    "model_id": active_model_id,
-                    **res["feature_vector"]
-                }])
+                export_df = pd.DataFrame([export_row])
                 csv_data = export_df.to_csv(index=False)
                 st.download_button(
                     label="Export Telemetry Audit (CSV)",
@@ -798,18 +811,7 @@ def render_dashboard(
                     width="stretch",
                 )
             elif "Parquet" in export_fmt:
-                export_df = pd.DataFrame([{
-                    "prompt": eval_prompt,
-                    "generated_response": res["generated_response"],
-                    "combined_probability": combined_prob,
-                    "combined_risk_pct": combined_pct,
-                    "confidence_score": conf_pct,
-                    "xgb_probability": xgb_prob,
-                    "lr_probability": lr_prob,
-                    "risk_tier": current_tier,
-                    "model_id": active_model_id,
-                    **res["feature_vector"]
-                }])
+                export_df = pd.DataFrame([export_row])
                 pq_buf = io.BytesIO()
                 export_df.to_parquet(pq_buf, index=False)
                 st.download_button(
@@ -829,9 +831,11 @@ def render_dashboard(
                 )
 
         with export_col2:
+            det_mode_str = "Intermediate Probing (40F)" if is_intermediate else "Universal Core (19F)"
             markdown_summary = textwrap.dedent(f"""
             ### Hallucination Observability & Risk Report
             - **Model**: `{active_model_id}`
+            - **Detector Mode**: `{det_mode_str}`
             - **Verdict**: {current_tier}
             - **Combined Risk**: {combined_pct:.1f}%
             - **Calibrated Confidence**: {conf_pct:.1f}%

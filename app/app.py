@@ -100,8 +100,9 @@ selected_model_name = st.session_state["selected_model_name"]
 active_model_id = MODEL_OPTIONS.get(selected_model_name, "Qwen/Qwen3.5-0.8B")
 threshold_low = st.session_state["threshold_low"]
 threshold_high = st.session_state["threshold_high"]
-active_specs = get_model_specs(selected_model_name)
-use_intermediate_probing = (st.session_state.get("detector_model_type", DEFAULT_DETECTOR_MODEL_TYPE) == "intermediate")
+detector_model_type = st.session_state.get("detector_model_type", DEFAULT_DETECTOR_MODEL_TYPE)
+use_intermediate_probing = (detector_model_type == "intermediate")
+active_specs = get_model_specs(selected_model_name, detector_type=detector_model_type)
 
 # ==============================================================================
 # 3. Sidebar (Identity, Navigation, Profile)
@@ -201,6 +202,7 @@ if active_nav == "Detector":
         threshold_low=threshold_low,
         threshold_high=threshold_high,
         is_evidence_mode=is_evidence_mode,
+        use_intermediate_probing=use_intermediate_probing,
     )
 
 # ------------------------------------------------------------------------------

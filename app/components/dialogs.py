@@ -3,7 +3,14 @@ Modal Dialogs for Infrastructure & Model Engine Configuration.
 """
 
 import streamlit as st
-from app.config import MODEL_OPTIONS, get_model_specs
+from app.config import (
+    DEFAULT_DETECTOR_MODEL_TYPE,
+    DETECTOR_MODEL_TYPES,
+    MODEL_OPTIONS,
+    get_detector_mode_specs,
+    get_model_specs,
+)
+from src.utils.model_registry import has_intermediate_models
 
 
 @st.dialog("Infrastructure & Model Engine Configuration", width="large")
@@ -41,8 +48,23 @@ def configure_infrastructure_dialog(cuda_available: bool, gpu_display: str, cpu_
             key="dialog_model_select",
         )
 
-        modal_specs = get_model_specs(new_model)
-        m_slug = MODEL_OPTIONS[new_model].split("/")[-1]
+        cur_det = st.session_state.get("detector_model_type", DEFAULT_DETECTOR_MODEL_TYPE)
+        new_model_id = MODEL_OPTIONS[new_model]
+        inter_available = has_intermediate_models(new_model_id)
+        det_options = [m["slug"] for m in DETECTOR_MODEL_TYPES if m["slug"] == "standard" or inter_available]
+        det_idx = det_options.index(cur_det) if cur_det in det_options else 0
+        new_det = st.radio(
+            "Detector Model Architecture",
+            options=det_options,
+            index=det_idx,
+            format_func=lambda s: get_detector_mode_specs(s)["label"] + f" ({get_detector_mode_specs(s)['short_tag']})",
+            horizontal=True,
+            help="Switch between the 19-feature Universal Core and 40-feature Debiased Intermediate Probing classifiers.",
+            key="dialog_detector_select",
+        )
+
+        modal_specs = get_model_specs(new_model, detector_type=new_det)
+        m_slug = new_model_id.split("/")[-1]
 
         st.markdown(
             f"""
@@ -184,15 +206,21 @@ def configure_infrastructure_dialog(cuda_available: bool, gpu_display: str, cpu_
 
     with tab_taxonomy:
         st.markdown('<div class="section-kicker">FEATURE TAXONOMY SPECIFICATION</div>', unsafe_allow_html=True)
+        active_det_label = get_detector_mode_specs(new_det)["label"]
         st.markdown(
-            """
+            f"""
             <div style="font-size: 12.5px; line-height: 1.8; color: var(--text-secondary); margin-top: 4px;">
+                <div style="margin-bottom: 8px; color: var(--cyan-text); font-weight: 600;">Active Mode in Dialog: {active_det_label}</div>
+                <div><strong>Universal Core (19 Features):</strong></div>
                 <div>• <strong style="color: var(--text-primary);">11 Internal Signals:</strong> Minimum / Average / Cumulative Log-Probabilities, Token Entropy, Margin Dynamics, Logit Variance.</div>
                 <div>• <strong style="color: var(--text-primary);">5 Self-Consistency Probes:</strong> Stochastic cross-sample agreement across k=5 candidate generations (Temperature T=0.7).</div>
                 <div>• <strong style="color: var(--text-primary);">3 NLI Agreement Passes:</strong> Cross-Encoder natural language inference verifying premise entailment and bidirectional contradiction.</div>
+                <div style="margin-top: 10px;"><strong>Intermediate Probing Extensions (+21 Features = 40 Total):</strong></div>
+                <div>• <strong style="color: var(--text-primary);">16 Relative Logit-Lens Signals:</strong> KL/JS divergence to final distribution and layer-to-final log-prob/prob gains across 4 transformer depths.</div>
+                <div>• <strong style="color: var(--text-primary);">5 INLP-Debiased Layer Probes:</strong> <code>resp_mean</code> linear probe logits across 3 diverse layers, orthogonally debiased against punctuation/length/template shortcuts.</div>
                 <div style="margin-top: 12px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); background: var(--badge-zinc-bg); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);">
                     ANTI-CONFOUNDER SHIELD:<br>
-                    <code>num_tokens</code> strictly isolated during calibration to eliminate length shortcut bias.
+                    <code>num_tokens</code> strictly isolated; <code>resp_last</code> &amp; surface punctuation directions projected out via INLP.
                 </div>
             </div>
             """,
@@ -203,11 +231,14 @@ def configure_infrastructure_dialog(cuda_available: bool, gpu_display: str, cpu_
     col_save, col_close = st.columns([1, 1])
     with col_save:
         if st.button("Apply & Update Runtime ↵", type="primary", width="stretch"):
-            if st.session_state.get("selected_model_name") != new_model:
-                st.session_state["selected_model_name"] = new_model
+            model_changed = (st.session_state.get("selected_model_name") != new_model)
+            det_changed = (st.session_state.get("detector_model_type") != new_det)
+            st.session_state["selected_model_name"] = new_model
+            st.session_state["detector_model_type"] = new_det
+            if model_changed or det_changed:
                 st.session_state["inference_result"] = None
-            else:
-                st.session_state["selected_model_name"] = new_model
+                if det_changed:
+                    st.session_state["bm_results"] = None
             if cuda_available and "dialog_hw_select" in st.session_state:
                 st.session_state["hardware_choice"] = st.session_state["dialog_hw_select"]
             st.session_state["threshold_low"] = new_t_low

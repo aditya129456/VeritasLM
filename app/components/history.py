@@ -13,7 +13,8 @@ import html
 from typing import Any, Dict, List
 import streamlit as st
 
-from app.config import MODEL_OPTIONS
+from app.config import MODEL_OPTIONS, format_detector_mode_label
+from src.utils.model_registry import has_intermediate_models
 from app.session import (
     get_session_id,
     get_session_history,
@@ -65,7 +66,7 @@ def render_history_view():
             <div class="history-kpi-card">
                 <div class="history-kpi-label">TOTAL AUDITS</div>
                 <div class="history-kpi-value">{analytics['total_checks']}</div>
-                <div class="history-kpi-sub">Current session checks</div>
+                <div class="history-kpi-sub">19F Core: {analytics.get('standard_count', 0)} · 40F Probing: {analytics.get('intermediate_count', 0)}</div>
             </div>
             <div class="history-kpi-card">
                 <div class="history-kpi-label">FAITHFUL VERDICTS</div>
@@ -98,15 +99,22 @@ def render_history_view():
         return
 
     # 3. Action & Filter Bar
-    # 3. Action & Filter Bar
-    col_search, col_filter, col_sort = st.columns([2.5, 1.5, 1.5])
+    col_search, col_detector, col_filter, col_sort = st.columns([2.2, 1.4, 1.3, 1.3])
     with col_search:
         search_query = st.text_input(
             "Search queries",
-            placeholder="Search prompt, context, or response text...",
+            placeholder="Search prompt, context, response, or detector...",
             label_visibility="collapsed",
             key="hist_search_input",
         ).strip().lower()
+
+    with col_detector:
+        detector_filter = st.selectbox(
+            "Filter Detector",
+            options=["All Detectors", "Universal Core (19F)", "Intermediate Probing (40F)"],
+            label_visibility="collapsed",
+            key="hist_detector_filter",
+        )
 
     with col_filter:
         tier_filter = st.selectbox(
@@ -188,11 +196,21 @@ def render_history_view():
             or search_query in str(r.get("input", {}).get("context", r.get("full_context", ""))).lower()
             or search_query in str(r.get("result", {}).get("generated_response", "")).lower()
             or search_query in str(r.get("model", "")).lower()
+            or search_query in format_detector_mode_label(r.get("probing_mode", "standard"))["label"].lower()
+            or search_query in format_detector_mode_label(r.get("probing_mode", "standard"))["short_tag"].lower()
             or any(
                 search_query in str(m.get("model_name", "")).lower()
                 or search_query in str(m.get("generated_response", "")).lower()
                 for m in r.get("model_summaries", [])
             )
+        ]
+
+    # Detector mode filter
+    if detector_filter != "All Detectors":
+        want_mode = "intermediate" if "Intermediate" in detector_filter else "standard"
+        filtered_records = [
+            r for r in filtered_records
+            if format_detector_mode_label(r.get("probing_mode", "standard"))["slug"] == want_mode
         ]
 
     # Tier filter
@@ -268,6 +286,7 @@ def _render_history_record_card(rec: Dict[str, Any], idx: int, force_open: bool 
     safe_model = html.escape(str(model_name))
     safe_rec_id = html.escape(str(rec_id))
     safe_tier = html.escape(str(tier))
+    det_meta = format_detector_mode_label(rec.get("probing_mode", "standard"))
 
     detail_state_key = f"hist_show_detail_{rec_id}"
     is_open = force_open or bool(st.session_state.get(detail_state_key, False))
@@ -282,10 +301,11 @@ def _render_history_record_card(rec: Dict[str, Any], idx: int, force_open: bool 
                     <span class="history-minimal-badge history-minimal-badge-q">QUESTION</span>
                     <span class="history-minimal-text">{safe_prompt}</span>
                 </div>
-                <div class="history-minimal-row" style="margin-top: 8px;">
+                <div class="history-minimal-row" style="margin-top: 8px; flex-wrap: wrap;">
                     <span class="history-minimal-badge history-minimal-badge-m">MODEL</span>
                     <span class="history-minimal-model-val">{safe_model}</span>
-                    <span class="history-tier-badge {tier_badge_class}" style="font-size: 10px; padding: 2px 7px; margin-left: 6px;">{safe_tier.upper()}</span>
+                    <span class="live-badge {det_meta['badge_class']}" style="font-size: 10px; padding: 1.5px 7px; margin-left: 6px;" title="{det_meta['label']}">{det_meta['short_tag']}</span>
+                    <span class="history-tier-badge {tier_badge_class}" style="font-size: 10px; padding: 2px 7px; margin-left: 4px;">{safe_tier.upper()}</span>
                 </div>
             </div>
             """,
@@ -350,6 +370,7 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
     safe_time = html.escape(str(time_str))
     safe_prompt = html.escape(prompt_text)
     safe_best = html.escape(str(best_model))
+    bm_det_meta = format_detector_mode_label(rec.get("probing_mode", "standard"))
 
     # Build model pill chips
     model_chips_html = []
@@ -384,6 +405,7 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
         f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
         f'<span class="history-record-id">{safe_rec_id}</span>'
         f'<span class="live-badge live-badge-primary" style="font-size: 10px; padding: 2px 8px; font-weight: 700;">◈ BENCHMARK SUITE</span>'
+        f'<span class="live-badge {bm_det_meta["badge_class"]}" style="font-size: 10px; padding: 2px 7px;">{bm_det_meta["short_tag"]}</span>'
         f'<span class="history-model-tag" style="background: var(--badge-zinc-bg);">{len(models)} MODELS COMPARED</span>'
         f'<span class="live-badge live-badge-emerald" style="font-size: 10px; padding: 2px 7px;">★ BEST: {safe_best} ({best_risk:.1f}%)</span>'
         f'</div>'
@@ -426,9 +448,11 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
                     else:
                         st.caption("No response text recorded.")
                 with col_m_diag:
+                    m_det_meta = format_detector_mode_label(m_info.get("probing_mode", bm_det_meta["slug"]))
                     st.markdown(f"**Neural Observability Metrics:**")
                     st.markdown(
                         f"""
+                        - **Detector Mode:** `{m_det_meta['label']}`
                         - **Decision Verdict:** `{m_info.get('tier')}`
                         - **Combined Risk:** `{m_info.get('combined_risk_pct'):.1f}%`
                         - **XGBoost Risk:** `{m_info.get('xgb_risk_pct'):.1f}%`
@@ -460,6 +484,7 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
             st.session_state["bm_prompt_ran"] = prompt_text
             st.session_state["bm_context_ran"] = context_text
             st.session_state["bm_preset_key"] = None
+            st.session_state["detector_model_type"] = bm_det_meta["slug"]
             st.session_state["active_nav"] = "Benchmark Mode"
             st.rerun()
 
@@ -487,6 +512,11 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
                         if first_m == opt_id:
                             st.session_state["selected_model_name"] = opt_name
                             break
+            target_id = MODEL_OPTIONS.get(st.session_state.get("selected_model_name", "Qwen 3.5 (0.8B)"), "Qwen/Qwen3.5-0.8B")
+            if bm_det_meta["slug"] == "intermediate" and has_intermediate_models(target_id):
+                st.session_state["detector_model_type"] = "intermediate"
+            else:
+                st.session_state["detector_model_type"] = "standard"
             st.session_state["active_nav"] = "Detector"
             st.rerun()
 
@@ -537,6 +567,7 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
     safe_rec_id = html.escape(str(rec_id))
     safe_model = html.escape(str(model_name))
     safe_time = html.escape(str(time_str))
+    det_meta = format_detector_mode_label(rec.get("probing_mode", "standard"))
 
     comb_bar_w = min(100.0, max(4.0, combined_risk_pct))
     xgb_bar_w = min(100.0, max(4.0, xgb_risk_pct))
@@ -548,10 +579,11 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
     card_html = (
         f'<div class="history-record-card" style="margin-bottom: 12px;">'
         f'<div class="history-record-header">'
-        f'<div style="display:flex;align-items:center;gap:8px;">'
+        f'<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">'
         f'<span class="history-record-id">{safe_rec_id}</span>'
         f'<span class="history-tier-badge {tier_badge_class}">{tier.upper()}</span>'
         f'<span class="history-model-tag">{safe_model}</span>'
+        f'<span class="live-badge {det_meta["badge_class"]}" style="font-size: 10px; padding: 1.5px 7px;" title="{det_meta["label"]}">{det_meta["short_tag"]}</span>'
         f'</div>'
         f'<div class="history-record-meta">'
         f'<span title="Timestamp">🕒 {safe_time}</span>'
@@ -614,6 +646,7 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
         st.markdown("**Neural Signal Diagnostics:**")
         st.markdown(
             f"""
+            - **Detector Mode:** `{det_meta['label']}`
             - **Combined Risk:** `{combined_risk_pct}%`
             - **XGBoost Risk:** `{xgb_risk_pct}%`
             - **Logistic Regression Risk:** `{lr_risk_pct}%`
@@ -648,6 +681,11 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
                         break
             if target_model:
                 st.session_state["selected_model_name"] = target_model
+            target_id = MODEL_OPTIONS.get(st.session_state.get("selected_model_name", "Qwen 3.5 (0.8B)"), "Qwen/Qwen3.5-0.8B")
+            if det_meta["slug"] == "intermediate" and has_intermediate_models(target_id):
+                st.session_state["detector_model_type"] = "intermediate"
+            else:
+                st.session_state["detector_model_type"] = "standard"
             st.session_state["active_nav"] = "Detector"
             st.rerun()
 

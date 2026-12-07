@@ -1,12 +1,16 @@
 """
-Intermediate Layer Probing Training & Evaluation Pipeline.
+Intermediate Layer Probing & Logit-Lens Signal Extraction Pipeline.
 
-Trains leak-free hidden-state linear probes across intermediate transformer layers
-and combines them with intermediate logit-lens/geometry dynamics and the 19
-Universal Core features to retrain Logistic Regression and XGBoost classifiers.
+Trains leak-free, surface-debiased hidden-state linear probes across intermediate
+transformer layers (resp_mean only, using Iterative Nullspace Projection to remove
+punctuation/length/template shortcuts) and combines them with relative logit-lens
+distributional-shift dynamics and the 19 Universal Core features to train Logistic
+Regression and XGBoost classifiers.
 
-Strictly preserves existing baseline/Universal Core models in models/{slug}/ by
-saving new intermediate-layer models to models/{slug}_intermediate/.
+Uses prompt-grouped stratified splitting so multi-answer TruthfulQA questions never
+leak across train/test or cross-validation folds, and strictly preserves existing
+baseline/Universal Core models in models/{slug}/ by saving intermediate-layer
+models to models/{slug}_intermediate/.
 """
 
 from __future__ import annotations
@@ -35,14 +39,10 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import (
     accuracy_score,
     average_precision_score,
-    brier_score_loss,
-    confusion_matrix,
     f1_score,
-    precision_score,
-    recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold, StratifiedKFold
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
@@ -56,7 +56,6 @@ from src.training.combined_models import (
     compute_baseline_comparison,
     evaluate_by_source_dataset,
     evaluate_predictions,
-    split_dataset,
 )
 from src.utils.model_registry import (
     REPO_ROOT,
@@ -71,6 +70,14 @@ logging.basicConfig(
     handlers=[logging.StreamHandler(sys.stdout)],
 )
 logger = logging.getLogger("intermediate_models")
+
+# Surface-invariant relative logit-lens distributional shift suffixes
+RELATIVE_LOGIT_LENS_SUFFIXES: Tuple[str, ...] = (
+    "_kl_final_to_layer",
+    "_js_div_to_final",
+    "_log_prob_gain",
+    "_prob_gain",
+)
 
 
 def get_intermediate_saved_model_dir(model_id: str) -> Path:
@@ -91,23 +98,146 @@ def get_intermediate_experiment_dir(model_id: str) -> Path:
     return exp_dir
 
 
+def get_relative_logit_lens_columns(inter_scalar_cols: Sequence[str]) -> List[str]:
+    """
+    Filter intermediate scalar columns to surface-invariant relative logit-lens
+    distributional dynamics (KL/JS divergence to final layer and log-prob/prob gains),
+    excluding length- and punctuation-confounded raw/geometry columns.
+    """
+    return [
+        c for c in inter_scalar_cols
+        if any(c.endswith(suffix) for suffix in RELATIVE_LOGIT_LENS_SUFFIXES)
+    ]
+
+
+def build_prompt_group_keys(
+    sources: Sequence[str],
+    prompts: Sequence[str],
+    ids: Sequence[str],
+) -> np.ndarray:
+    """
+    Build group keys for leak-free splitting: TruthfulQA items share questions across
+    multiple candidate answers so they are grouped by prompt; HaluEval and FEVER items
+    are grouped by unique example ID.
+    """
+    return np.array([
+        str(p) if str(s) == "truthfulqa" else str(eid)
+        for s, p, eid in zip(sources, prompts, ids)
+    ])
+
+
 def _make_stratified_folds(
     y: np.ndarray,
     sources: np.ndarray,
     n_splits: int = 5,
     random_state: int = 42,
+    groups: Optional[np.ndarray] = None,
 ) -> List[Tuple[np.ndarray, np.ndarray]]:
-    """Create deterministic stratified CV folds preserving (source_dataset, label)."""
+    """Create deterministic stratified CV folds preserving (source_dataset, label) and optional prompt groups."""
     strat_key = np.array([f"{s}_{lbl}" for s, lbl in zip(sources, y)])
+    if groups is not None and len(np.unique(groups)) >= n_splits:
+        sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
+        return list(sgkf.split(np.zeros(len(y)), strat_key, groups))
     skf = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=random_state)
     return list(skf.split(np.zeros(len(y)), strat_key))
 
 
-def _build_probe_pipeline(C: float = 0.05, random_state: int = 42) -> Pipeline:
+def _build_probe_pipeline(C: float = 0.005, random_state: int = 42) -> Pipeline:
     return Pipeline([
         ("scaler", StandardScaler()),
         ("classifier", LogisticRegression(C=C, max_iter=1000, solver="lbfgs", random_state=random_state)),
     ])
+
+
+def fit_inlp_projection(
+    X_tr: np.ndarray,
+    nuisance_arrays: Optional[Sequence[np.ndarray]] = None,
+    n_iters: int = 5,
+    c_nuis: float = 0.1,
+    random_state: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Compute standardization statistics (mean, scale) and an Iterative Nullspace
+    Projection (INLP) matrix on training activations to remove linear directions
+    predictive of nuisance variables (dataset template, trailing period, short span).
+    """
+    X_arr = np.asarray(X_tr, dtype=np.float32)
+    mean_ = X_arr.mean(axis=0, keepdims=True)
+    scale_ = X_arr.std(axis=0, keepdims=True)
+    scale_ = np.where(scale_ < 1e-6, 1.0, scale_).astype(np.float32)
+
+    Xs = (X_arr - mean_) / scale_
+    dim = Xs.shape[1]
+    P = np.eye(dim, dtype=np.float32)
+
+    if not nuisance_arrays or n_iters <= 0:
+        return mean_.astype(np.float32), scale_, P
+
+    Xp = Xs.copy()
+    for _ in range(n_iters):
+        for nz in nuisance_arrays:
+            nz_arr = np.asarray(nz, dtype=int)
+            if len(np.unique(nz_arr)) < 2:
+                continue
+            clf_n = LogisticRegression(C=c_nuis, max_iter=150, tol=1e-3, solver="lbfgs", random_state=random_state)
+            clf_n.fit(Xp, nz_arr)
+            w = clf_n.coef_[0].astype(np.float32)
+            norm = float(np.linalg.norm(w))
+            if norm < 1e-8:
+                continue
+            w = w / norm
+            Xp = Xp - np.outer(Xp @ w, w)
+            P = P - np.outer(P @ w, w)
+
+    return mean_.astype(np.float32), scale_, P
+
+
+def _fit_single_probe(
+    X_tr: np.ndarray,
+    y_tr: np.ndarray,
+    C: float,
+    nuisance_arrays: Optional[Sequence[np.ndarray]] = None,
+    inlp_iters: int = 5,
+    random_state: int = 42,
+) -> Dict[str, Any]:
+    """Fit an INLP-debiased (or standard if no nuisance arrays) linear probe."""
+    if nuisance_arrays:
+        mean_, scale_, proj = fit_inlp_projection(
+            X_tr, nuisance_arrays=nuisance_arrays, n_iters=inlp_iters, random_state=random_state
+        )
+        Xp = ((np.asarray(X_tr, dtype=np.float32) - mean_) / scale_) @ proj
+        clf = LogisticRegression(C=float(C), max_iter=1000, solver="lbfgs", random_state=random_state)
+        clf.fit(Xp, y_tr)
+        return {
+            "scaler_mean": mean_.squeeze(0),
+            "scaler_scale": scale_.squeeze(0),
+            "proj_matrix": proj,
+            "classifier": clf,
+            "pipeline": None,
+        }
+
+    pipe = _build_probe_pipeline(C=float(C), random_state=random_state)
+    pipe.fit(X_tr, y_tr)
+    return {
+        "scaler_mean": None,
+        "scaler_scale": None,
+        "proj_matrix": None,
+        "classifier": None,
+        "pipeline": pipe,
+    }
+
+
+def _score_single_probe(X: np.ndarray, probe_obj: Dict[str, Any]) -> np.ndarray:
+    """Return decision-function logits for a fitted probe artifact."""
+    X_arr = np.asarray(X, dtype=np.float32)
+    if probe_obj.get("pipeline") is not None:
+        return probe_obj["pipeline"].decision_function(X_arr)
+    mean_ = probe_obj["scaler_mean"]
+    scale_ = probe_obj["scaler_scale"]
+    proj = probe_obj["proj_matrix"]
+    clf = probe_obj["classifier"]
+    Xp = ((X_arr - mean_) / scale_) @ proj
+    return clf.decision_function(Xp)
 
 
 def sweep_intermediate_layers(
@@ -115,18 +245,26 @@ def sweep_intermediate_layers(
     train_indices: np.ndarray,
     y_all: np.ndarray,
     sources_all: np.ndarray,
-    c_grid: Sequence[float] = (0.005, 0.02, 0.1, 0.5),
-    pool_modes: Sequence[str] = ("resp_mean", "resp_last", "prompt_last"),
+    c_grid: Sequence[float] = (0.002, 0.005, 0.02, 0.1),
+    pool_modes: Sequence[str] = ("resp_mean",),
     n_splits: int = 5,
     random_state: int = 42,
+    groups_all: Optional[np.ndarray] = None,
+    nuisance_all: Optional[Sequence[np.ndarray]] = None,
+    inlp_iters: int = 5,
 ) -> Dict[str, Any]:
     """
     Evaluate linear probing accuracy and ROC-AUC for every transformer layer [1..L]
-    strictly using cross-validation on the training split.
+    strictly using cross-validation on the specified training indices.
     """
     y_train = y_all[train_indices]
     src_train = sources_all[train_indices]
-    folds = _make_stratified_folds(y_train, src_train, n_splits=n_splits, random_state=random_state)
+    grp_train = groups_all[train_indices] if groups_all is not None else None
+    nuis_train = [np.asarray(nz)[train_indices] for nz in nuisance_all] if nuisance_all else None
+
+    folds = _make_stratified_folds(
+        y_train, src_train, n_splits=n_splits, random_state=random_state, groups=grp_train
+    )
 
     num_layers = int(pools["resp_mean"].shape[1])
     sweep_records: List[Dict[str, Any]] = []
@@ -138,17 +276,39 @@ def sweep_intermediate_layers(
 
         for layer_idx in range(1, num_layers + 1):
             X_layer = X_mode[:, layer_idx - 1, :]
+            # Precompute fold projections once per (layer, fold) instead of repeating across c_grid
+            fold_data: List[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = []
+            for tr_i, val_i in folds:
+                if nuis_train:
+                    fold_nuis = [nz[tr_i] for nz in nuis_train]
+                    mean_, scale_, proj = fit_inlp_projection(
+                        X_layer[tr_i],
+                        nuisance_arrays=fold_nuis,
+                        n_iters=inlp_iters,
+                        random_state=random_state,
+                    )
+                    X_tr_p = ((X_layer[tr_i] - mean_) / scale_) @ proj
+                    X_val_p = ((X_layer[val_i] - mean_) / scale_) @ proj
+                else:
+                    scaler = StandardScaler()
+                    X_tr_p = scaler.fit_transform(X_layer[tr_i])
+                    X_val_p = scaler.transform(X_layer[val_i])
+                fold_data.append((tr_i, val_i, X_tr_p, X_val_p))
+
             best_c = float(c_grid[0])
             best_auc = -1.0
             best_metrics: Dict[str, float] = {}
 
             for c_val in c_grid:
-                oof_probs = np.zeros(len(y_train), dtype=np.float64)
-                for tr_i, val_i in folds:
-                    pipe = _build_probe_pipeline(C=float(c_val), random_state=random_state)
-                    pipe.fit(X_layer[tr_i], y_train[tr_i])
-                    oof_probs[val_i] = pipe.predict_proba(X_layer[val_i])[:, 1]
+                oof_logits = np.zeros(len(y_train), dtype=np.float64)
+                for tr_i, val_i, X_tr_p, X_val_p in fold_data:
+                    clf = LogisticRegression(
+                        C=float(c_val), max_iter=500, tol=1e-3, solver="lbfgs", random_state=random_state
+                    )
+                    clf.fit(X_tr_p, y_train[tr_i])
+                    oof_logits[val_i] = clf.decision_function(X_val_p)
 
+                oof_probs = 1.0 / (1.0 + np.exp(-np.clip(oof_logits, -30.0, 30.0)))
                 oof_preds = (oof_probs >= 0.5).astype(int)
                 roc = float(roc_auc_score(y_train, oof_probs))
                 acc = float(accuracy_score(y_train, oof_preds))
@@ -234,23 +394,43 @@ def fit_and_extract_probe_features(
     layer_c_specs: Sequence[Tuple[int, str, float]],
     n_splits: int = 5,
     random_state: int = 42,
+    groups_all: Optional[np.ndarray] = None,
+    nuisance_all: Optional[Sequence[np.ndarray]] = None,
+    probe_fit_mask_all: Optional[np.ndarray] = None,
+    inlp_iters: int = 5,
+    include_prob_features: bool = True,
+    include_max_logit: bool = True,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
     """
     Fit leak-free intermediate hidden-state linear probes.
 
-    On the training split, produces 5-fold out-of-fold (OOF) decision-function logits
-    and probabilities so downstream classifiers never see in-sample probe overfitting.
-    Fits final probes on the full training split to score the test split and future queries.
-
-    Parameters:
-        layer_c_specs: Sequence of (layer_idx, pool_mode, C).
-
-    Returns:
-        Tuple of (train_probe_df, test_probe_df, probe_bundle_dict).
+    When `probe_fit_mask_all` is provided (e.g., style-balanced TruthfulQA + FEVER rows
+    only), probes are fit strictly on `train_indices ∩ probe_fit_mask_all`:
+      - Rows inside the fit subset receive 5-fold (grouped) out-of-fold logits.
+      - Training rows outside the fit subset (e.g. HaluEval) are scored by the full
+        fit-subset probe with zero leakage since they were excluded from probe fitting.
+      - Test rows are scored by the full fit-subset probe.
     """
-    y_train = y_all[train_indices]
-    src_train = sources_all[train_indices]
-    folds = _make_stratified_folds(y_train, src_train, n_splits=n_splits, random_state=random_state)
+    train_indices = np.asarray(train_indices, dtype=np.int64)
+    test_indices = np.asarray(test_indices, dtype=np.int64)
+
+    if probe_fit_mask_all is not None:
+        fit_mask_tr = np.asarray(probe_fit_mask_all, dtype=bool)[train_indices]
+    else:
+        fit_mask_tr = np.ones(len(train_indices), dtype=bool)
+
+    fit_global_idx = train_indices[fit_mask_tr]
+    nonfit_tr_pos = np.where(~fit_mask_tr)[0]
+    fit_tr_pos = np.where(fit_mask_tr)[0]
+
+    y_fit = y_all[fit_global_idx]
+    src_fit = sources_all[fit_global_idx]
+    grp_fit = groups_all[fit_global_idx] if groups_all is not None else None
+    nuis_fit = [np.asarray(nz)[fit_global_idx] for nz in nuisance_all] if nuisance_all else None
+
+    folds = _make_stratified_folds(
+        y_fit, src_fit, n_splits=n_splits, random_state=random_state, groups=grp_fit
+    )
 
     train_cols: Dict[str, np.ndarray] = {}
     test_cols: Dict[str, np.ndarray] = {}
@@ -261,29 +441,44 @@ def fit_and_extract_probe_features(
 
     for layer_idx, pool_mode, c_val in layer_c_specs:
         X_full = pools[pool_mode][:, layer_idx - 1, :].astype(np.float32)
-        X_tr = X_full[train_indices]
+        X_fit = X_full[fit_global_idx]
         X_te = X_full[test_indices]
 
-        oof_logits = np.zeros(len(train_indices), dtype=np.float64)
-        for tr_i, val_i in folds:
-            fold_pipe = _build_probe_pipeline(C=c_val, random_state=random_state)
-            fold_pipe.fit(X_tr[tr_i], y_train[tr_i])
-            oof_logits[val_i] = fold_pipe.decision_function(X_tr[val_i])
+        full_probe = _fit_single_probe(
+            X_fit,
+            y_fit,
+            C=float(c_val),
+            nuisance_arrays=nuis_fit,
+            inlp_iters=inlp_iters,
+            random_state=random_state,
+        )
 
-        full_pipe = _build_probe_pipeline(C=c_val, random_state=random_state)
-        full_pipe.fit(X_tr, y_train)
-        test_logits = full_pipe.decision_function(X_te)
+        oof_logits = np.zeros(len(train_indices), dtype=np.float64)
+        if len(nonfit_tr_pos) > 0:
+            oof_logits[nonfit_tr_pos] = _score_single_probe(X_full[train_indices[nonfit_tr_pos]], full_probe)
+
+        for tr_i, val_i in folds:
+            fold_nuis = [nz[tr_i] for nz in nuis_fit] if nuis_fit else None
+            fold_probe = _fit_single_probe(
+                X_fit[tr_i],
+                y_fit[tr_i],
+                C=float(c_val),
+                nuisance_arrays=fold_nuis,
+                inlp_iters=inlp_iters,
+                random_state=random_state,
+            )
+            oof_logits[fit_tr_pos[val_i]] = _score_single_probe(X_fit[val_i], fold_probe)
+
+        test_logits = _score_single_probe(X_te, full_probe)
 
         feat_logit = f"probe_{pool_mode}_l{layer_idx}_logit"
         feat_prob = f"probe_{pool_mode}_l{layer_idx}_prob"
 
-        oof_probs = 1.0 / (1.0 + np.exp(-np.clip(oof_logits, -30.0, 30.0)))
-        test_probs = 1.0 / (1.0 + np.exp(-np.clip(test_logits, -30.0, 30.0)))
-
         train_cols[feat_logit] = oof_logits
-        train_cols[feat_prob] = oof_probs
         test_cols[feat_logit] = test_logits
-        test_cols[feat_prob] = test_probs
+        if include_prob_features:
+            train_cols[feat_prob] = 1.0 / (1.0 + np.exp(-np.clip(oof_logits, -30.0, 30.0)))
+            test_cols[feat_prob] = 1.0 / (1.0 + np.exp(-np.clip(test_logits, -30.0, 30.0)))
 
         train_logit_matrix.append(oof_logits)
         test_logit_matrix.append(test_logits)
@@ -293,18 +488,19 @@ def fit_and_extract_probe_features(
             "pool_mode": str(pool_mode),
             "C": float(c_val),
             "logit_feature": feat_logit,
-            "prob_feature": feat_prob,
-            "pipeline": full_pipe,
+            "prob_feature": feat_prob if include_prob_features else None,
+            **full_probe,
         })
 
     # Add cross-layer probe summary features
     tr_mat = np.stack(train_logit_matrix, axis=1)
     te_mat = np.stack(test_logit_matrix, axis=1)
     train_cols["probe_mean_logit"] = tr_mat.mean(axis=1)
-    train_cols["probe_max_logit"] = tr_mat.max(axis=1)
-    train_cols["probe_std_logit"] = tr_mat.std(axis=1)
     test_cols["probe_mean_logit"] = te_mat.mean(axis=1)
-    test_cols["probe_max_logit"] = te_mat.max(axis=1)
+    if include_max_logit:
+        train_cols["probe_max_logit"] = tr_mat.max(axis=1)
+        test_cols["probe_max_logit"] = te_mat.max(axis=1)
+    train_cols["probe_std_logit"] = tr_mat.std(axis=1)
     test_cols["probe_std_logit"] = te_mat.std(axis=1)
 
     probe_bundle = {
@@ -312,6 +508,9 @@ def fit_and_extract_probe_features(
         "probe_layers": sorted(set(int(p["layer"]) for p in fitted_probes)),
         "pool_modes": sorted(set(str(p["pool_mode"]) for p in fitted_probes)),
         "probe_feature_names": list(train_cols.keys()),
+        "include_prob_features": bool(include_prob_features),
+        "include_max_logit": bool(include_max_logit),
+        "debiased_inlp": bool(nuisance_all is not None),
     }
 
     return pd.DataFrame(train_cols), pd.DataFrame(test_cols), probe_bundle
@@ -327,6 +526,8 @@ def score_with_probe_bundle(
     """
     out: Dict[str, float] = {}
     logits_list: List[float] = []
+    include_prob = probe_bundle.get("include_prob_features", True)
+    include_max = probe_bundle.get("include_max_logit", True)
 
     for spec in probe_bundle["probes"]:
         key = f"{spec['pool_mode']}_l{spec['layer']}"
@@ -334,15 +535,17 @@ def score_with_probe_bundle(
         if vec is None:
             raise KeyError(f"Missing pooled hidden vector '{key}' for intermediate probe scoring.")
         x_arr = np.asarray(vec, dtype=np.float32).reshape(1, -1)
-        logit = float(spec["pipeline"].decision_function(x_arr)[0])
-        prob = float(1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))))
+        logit = float(_score_single_probe(x_arr, spec)[0])
         out[spec["logit_feature"]] = logit
-        out[spec["prob_feature"]] = prob
+        if include_prob and spec.get("prob_feature"):
+            prob = float(1.0 / (1.0 + np.exp(-np.clip(logit, -30.0, 30.0))))
+            out[spec["prob_feature"]] = prob
         logits_list.append(logit)
 
     arr = np.asarray(logits_list, dtype=np.float64)
     out["probe_mean_logit"] = float(arr.mean())
-    out["probe_max_logit"] = float(arr.max())
+    if include_max:
+        out["probe_max_logit"] = float(arr.max())
     out["probe_std_logit"] = float(arr.std())
     return out
 
@@ -352,18 +555,21 @@ def _tune_meta_models_cv(
     y_train: pd.Series,
     meta_train: pd.DataFrame,
     random_state: int = 42,
+    groups_train: Optional[np.ndarray] = None,
 ) -> Tuple[Pipeline, XGBClassifier, Dict[str, Any]]:
     """
     Select regularized Logistic Regression C and XGBoost hyperparameters strictly
-    via 5-fold stratified CV on the training split, then refit on full X_train.
+    via 5-fold stratified (grouped) CV on the training split, then refit on full X_train.
     """
     y_arr = y_train.to_numpy(dtype=int)
     src_arr = meta_train["source_dataset"].astype(str).to_numpy()
-    folds = _make_stratified_folds(y_arr, src_arr, n_splits=5, random_state=random_state)
+    folds = _make_stratified_folds(
+        y_arr, src_arr, n_splits=5, random_state=random_state, groups=groups_train
+    )
 
     # 1. Tune Logistic Regression C
     lr_candidates = (0.01, 0.05, 0.1, 0.25, 0.5, 1.0)
-    best_lr_c = 0.1
+    best_lr_c = 0.05
     best_lr_score = -1.0
     for c_val in lr_candidates:
         oof = np.zeros(len(X_train), dtype=np.float64)
@@ -387,12 +593,12 @@ def _tune_meta_models_cv(
 
     # 2. Tune XGBoost configuration
     xgb_candidates = [
-        {"n_estimators": 100, "max_depth": 4, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.8, "gamma": 0.1, "reg_lambda": 1.0},
-        {"n_estimators": 150, "max_depth": 3, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.6, "gamma": 0.2, "reg_lambda": 2.0},
-        {"n_estimators": 200, "max_depth": 4, "learning_rate": 0.03, "subsample": 0.8, "colsample_bytree": 0.5, "gamma": 0.2, "reg_lambda": 3.0},
-        {"n_estimators": 250, "max_depth": 5, "learning_rate": 0.03, "subsample": 0.8, "colsample_bytree": 0.5, "gamma": 0.3, "reg_lambda": 5.0},
+        {"n_estimators": 100, "max_depth": 3, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.7, "gamma": 0.2, "reg_lambda": 2.0},
+        {"n_estimators": 150, "max_depth": 3, "learning_rate": 0.05, "subsample": 0.8, "colsample_bytree": 0.7, "gamma": 0.2, "reg_lambda": 2.0},
+        {"n_estimators": 200, "max_depth": 4, "learning_rate": 0.03, "subsample": 0.8, "colsample_bytree": 0.6, "gamma": 0.2, "reg_lambda": 3.0},
+        {"n_estimators": 250, "max_depth": 4, "learning_rate": 0.03, "subsample": 0.8, "colsample_bytree": 0.6, "gamma": 0.3, "reg_lambda": 5.0},
     ]
-    best_xgb_params = xgb_candidates[0]
+    best_xgb_params = xgb_candidates[1]
     best_xgb_score = -1.0
     for params in xgb_candidates:
         oof = np.zeros(len(X_train), dtype=np.float64)
@@ -427,6 +633,22 @@ def _tune_meta_models_cv(
     return lr_pipeline, xgb_model, tuning_info
 
 
+def _resolve_supervised_signals_path(model_id: str, univ_path: Path) -> Path:
+    """Locate supervised_signals_combined.parquet containing prompt, response, and num_tokens."""
+    exp_root = get_model_experiment_dir(model_id)
+    candidates = [
+        exp_root / "supervised_signals_combined.parquet",
+        univ_path.parent.parent / "supervised_signals_combined.parquet",
+        REPO_ROOT / "experiments" / "baselines" / "supervised_signals_combined.parquet",
+    ]
+    for p in candidates:
+        if p.exists():
+            return p
+    raise FileNotFoundError(
+        f"supervised_signals_combined.parquet not found for '{model_id}' in {[str(c) for c in candidates]}"
+    )
+
+
 def train_intermediate_models_for_model(
     model_id: str = "Qwen/Qwen3.5-0.8B",
     universal_features_path: Optional[Union[str, Path]] = None,
@@ -437,10 +659,13 @@ def train_intermediate_models_for_model(
     top_k_probe_layers: int = 3,
 ) -> Dict[str, Any]:
     """
-    Run layer-sweep CV on the training split, build leak-free intermediate probe
-    features combined with logit-lens/geometry and 19 Universal Core features,
-    retrain Logistic Regression and XGBoost, evaluate on the identical 800-sample
-    holdout split, and serialize new models to models/{slug}_intermediate/.
+    Run prompt-grouped, INLP-debiased intermediate probing training and evaluation:
+      1. Prompt-grouped 80/20 stratified split (zero TruthfulQA question leakage).
+      2. INLP-debiased resp_mean linear probes fit strictly on style-balanced train rows
+         (TruthfulQA + FEVER) to eliminate HaluEval punctuation/length shortcuts.
+      3. Surface-invariant relative logit-lens dynamics (KL/JS divergence & prob gains)
+         combined with the 19 Universal Core features (40 features total).
+      4. Save models to models/{slug}_intermediate/ leaving models/{slug}/ untouched.
     """
     t_start = time.perf_counter()
     slug = get_model_slug(model_id)
@@ -450,6 +675,7 @@ def train_intermediate_models_for_model(
     univ_path = Path(universal_features_path) if universal_features_path is not None else get_universal_features_path(model_id)
     inter_parquet = exp_dir / "intermediate_signals_combined.parquet"
     pools_npz = exp_dir / "hidden_states_pooled.npz"
+    sig_parquet = _resolve_supervised_signals_path(model_id, univ_path)
 
     if not univ_path.exists():
         raise FileNotFoundError(f"Universal features not found: '{univ_path}'")
@@ -461,15 +687,18 @@ def train_intermediate_models_for_model(
 
     df_univ = pd.read_parquet(univ_path)
     df_inter = pd.read_parquet(inter_parquet)
+    df_sig = pd.read_parquet(sig_parquet)
     npz_data = np.load(pools_npz, allow_pickle=False)
     pools = {k: npz_data[k] for k in npz_data.files}
 
-    # Align everything strictly to df_univ ID order so split_dataset matches baseline identically
+    # Align all tables strictly to df_univ ID order
     df_univ["id"] = df_univ["id"].astype(str)
     df_inter["id"] = df_inter["id"].astype(str)
+    df_sig["id"] = df_sig["id"].astype(str)
     id_order = df_univ["id"].tolist()
 
     df_inter = df_inter.set_index("id").loc[id_order].reset_index()
+    df_sig = df_sig.set_index("id").loc[id_order].reset_index()
 
     npz_id_map = {str(eid): idx for idx, eid in enumerate(pools["ids"])}
     npz_order = np.array([npz_id_map[eid] for eid in id_order], dtype=np.int64)
@@ -477,40 +706,48 @@ def train_intermediate_models_for_model(
         if k in pools:
             pools[k] = pools[k][npz_order]
 
-    # Exact baseline 80/20 stratified split
     X_univ = df_univ[UNIVERSAL_CORE_FEATURES].copy()
     y_all = df_univ["label"].astype(int).copy()
     meta_all = df_univ[METADATA_COLUMNS].copy()
+    y_np = y_all.to_numpy(dtype=int)
+    src_np = meta_all["source_dataset"].astype(str).to_numpy()
+    prompts_np = df_sig["prompt"].astype(str).to_numpy()
 
-    # Compute deterministic train/test row indices using the exact same split_dataset key
-    strat_key = meta_all["source_dataset"].astype(str) + "_" + y_all.astype(str)
-    from sklearn.model_selection import train_test_split
-    all_idx = np.arange(len(df_univ))
-    train_idx, test_idx = train_test_split(
-        all_idx,
-        test_size=test_size,
-        random_state=random_state,
-        stratify=strat_key,
-    )
+    # Prompt-grouped 80/20 stratified split (prevents TruthfulQA question leakage across train/test)
+    group_keys = build_prompt_group_keys(src_np, prompts_np, id_order)
+    strat_key = np.array([f"{s}_{lbl}" for s, lbl in zip(src_np, y_np)])
+    n_splits_split = max(2, int(round(1.0 / test_size)))
+    sgkf_split = StratifiedGroupKFold(n_splits=n_splits_split, shuffle=True, random_state=random_state)
+    train_idx, test_idx = next(sgkf_split.split(np.zeros(len(y_np)), strat_key, group_keys))
     train_idx = np.asarray(train_idx, dtype=np.int64)
     test_idx = np.asarray(test_idx, dtype=np.int64)
 
-    # Verify identical split IDs vs split_dataset()
-    _, _, _, _, meta_tr_ref, meta_te_ref = split_dataset(X_univ, y_all, meta_all, test_size=test_size, random_state=random_state)
-    assert meta_all.iloc[train_idx]["id"].tolist() == meta_tr_ref["id"].tolist(), "Train split ID mismatch!"
-    assert meta_all.iloc[test_idx]["id"].tolist() == meta_te_ref["id"].tolist(), "Test split ID mismatch!"
+    # Surface nuisance indicators (used ONLY inside training folds for INLP projection)
+    ends_period_np = df_sig["response"].astype(str).str.strip().str.endswith(".").to_numpy(dtype=int)
+    is_short_np = (df_sig["num_tokens"].to_numpy(dtype=float) <= 5.0).astype(int)
+    is_fever_np = (src_np == "fever").astype(int)
+    nuisance_all = [is_fever_np, ends_period_np, is_short_np]
 
-    y_np = y_all.to_numpy(dtype=int)
-    src_np = meta_all["source_dataset"].astype(str).to_numpy()
+    # Fit probes strictly on style-balanced datasets (TruthfulQA + FEVER) to avoid HaluEval period/length shortcuts
+    has_tqa_fev = int(np.sum(src_np[train_idx] != "halueval")) >= 100
+    probe_fit_mask = (src_np != "halueval") if has_tqa_fev else np.ones(len(y_np), dtype=bool)
+    sweep_train_idx = train_idx[probe_fit_mask[train_idx]]
 
-    # Step A: Layer-by-layer CV sweep on train_idx ONLY
-    logger.info("Running layer-by-layer CV sweep on training split (3,200 rows)...")
+    # Step A: Layer-by-layer INLP-debiased grouped CV sweep on style-balanced train rows
+    logger.info(
+        f"Running grouped, INLP-debiased resp_mean CV sweep on {len(sweep_train_idx)} "
+        f"style-balanced train rows (held-out test={len(test_idx)})..."
+    )
     sweep_results = sweep_intermediate_layers(
         pools=pools,
-        train_indices=train_idx,
+        train_indices=sweep_train_idx,
         y_all=y_np,
         sources_all=src_np,
+        pool_modes=("resp_mean",),
         random_state=random_state,
+        groups_all=group_keys,
+        nuisance_all=nuisance_all,
+        inlp_iters=5,
     )
     with open(exp_dir / "layer_sweep_results.json", "w", encoding="utf-8") as f:
         json.dump(sweep_results, f, indent=2)
@@ -521,25 +758,14 @@ def train_intermediate_models_for_model(
             f"CV Acc={info['cv_accuracy']:.4f}, ROC-AUC={info['cv_roc_auc']:.4f}"
         )
 
-    # Select top diverse intermediate layers for resp_mean, resp_last, and prompt_last
+    # Select top diverse intermediate resp_mean layers ONLY (drop resp_last and prompt_last)
     sel_resp_mean = select_diverse_intermediate_layers(
         sweep_results, pool_mode="resp_mean", top_k=top_k_probe_layers, min_spacing=3, exclude_final_layer=True
     )
-    sel_resp_last = select_diverse_intermediate_layers(
-        sweep_results, pool_mode="resp_last", top_k=2, min_spacing=4, exclude_final_layer=True
-    )
-    sel_prompt_last = select_diverse_intermediate_layers(
-        sweep_results, pool_mode="prompt_last", top_k=2, min_spacing=4, exclude_final_layer=True
-    )
+    layer_c_specs: List[Tuple[int, str, float]] = [(l, "resp_mean", c) for l, c in sel_resp_mean]
+    logger.info(f"Selected debiased resp_mean probe specs: {layer_c_specs}")
 
-    layer_c_specs: List[Tuple[int, str, float]] = (
-        [(l, "resp_mean", c) for l, c in sel_resp_mean]
-        + [(l, "resp_last", c) for l, c in sel_resp_last]
-        + [(l, "prompt_last", c) for l, c in sel_prompt_last]
-    )
-    logger.info(f"Selected intermediate layer probe specs: {layer_c_specs}")
-
-    # Step B: Leak-free OOF probe features for train, full-train probe features for test
+    # Step B: Leak-free grouped OOF probe logits (compact 5 features, no redundant _prob/max duplicates)
     df_probe_train, df_probe_test, probe_bundle = fit_and_extract_probe_features(
         pools=pools,
         train_indices=train_idx,
@@ -548,16 +774,22 @@ def train_intermediate_models_for_model(
         sources_all=src_np,
         layer_c_specs=layer_c_specs,
         random_state=random_state,
+        groups_all=group_keys,
+        nuisance_all=nuisance_all,
+        probe_fit_mask_all=probe_fit_mask,
+        inlp_iters=5,
+        include_prob_features=False,
+        include_max_logit=False,
     )
 
-    # Add logit-lens layer list to probe bundle for live inference alignment
     logit_lens_layers = pools["logit_lens_layers"].tolist() if "logit_lens_layers" in pools else []
     probe_bundle["logit_lens_layers"] = [int(x) for x in logit_lens_layers]
     probe_bundle["model_id"] = model_id
 
-    # Step C: Assemble combined feature matrix (Universal 19 + Intermediate Scalar + Layer Probes)
-    inter_scalar_cols = [c for c in df_inter.columns if c not in METADATA_COLUMNS]
-    forbidden_overlap = (set(inter_scalar_cols) | set(UNIVERSAL_CORE_FEATURES) | set(df_probe_train.columns)).intersection(
+    # Step C: Assemble 40-feature matrix (19 Universal Core + 16 Relative Logit-Lens + 5 Debiased Probes)
+    all_inter_scalar_cols = [c for c in df_inter.columns if c not in METADATA_COLUMNS]
+    rel_ll_cols = get_relative_logit_lens_columns(all_inter_scalar_cols)
+    forbidden_overlap = (set(rel_ll_cols) | set(UNIVERSAL_CORE_FEATURES) | set(df_probe_train.columns)).intersection(
         FORBIDDEN_FEATURE_COLUMNS
     )
     if forbidden_overlap:
@@ -566,7 +798,7 @@ def train_intermediate_models_for_model(
     X_base_train = pd.concat(
         [
             X_univ.iloc[train_idx].reset_index(drop=True),
-            df_inter[inter_scalar_cols].iloc[train_idx].reset_index(drop=True),
+            df_inter[rel_ll_cols].iloc[train_idx].reset_index(drop=True),
             df_probe_train.reset_index(drop=True),
         ],
         axis=1,
@@ -574,14 +806,14 @@ def train_intermediate_models_for_model(
     X_base_test = pd.concat(
         [
             X_univ.iloc[test_idx].reset_index(drop=True),
-            df_inter[inter_scalar_cols].iloc[test_idx].reset_index(drop=True),
+            df_inter[rel_ll_cols].iloc[test_idx].reset_index(drop=True),
             df_probe_test.reset_index(drop=True),
         ],
         axis=1,
     )
     feature_columns = list(X_base_train.columns)
     probe_bundle["feature_columns"] = feature_columns
-    probe_bundle["intermediate_scalar_columns"] = inter_scalar_cols
+    probe_bundle["intermediate_scalar_columns"] = rel_ll_cols
 
     if not np.isfinite(X_base_train.to_numpy(dtype=float)).all():
         raise ValueError("Non-finite values in X_base_train.")
@@ -593,13 +825,14 @@ def train_intermediate_models_for_model(
     meta_train = meta_all.iloc[train_idx].reset_index(drop=True)
     meta_test = meta_all.iloc[test_idx].reset_index(drop=True)
 
-    # Step D: Train and tune LR & XGBoost strictly on X_base_train
-    logger.info(f"Training new LR & XGBoost models on {len(feature_columns)} features ({len(X_base_train)} train rows)...")
+    # Step D: Train and tune LR & XGBoost strictly on X_base_train with grouped CV
+    logger.info(f"Training LR & XGBoost models on {len(feature_columns)} debiased features ({len(X_base_train)} train rows)...")
     lr_pipeline, xgb_model, tuning_info = _tune_meta_models_cv(
         X_train=X_base_train,
         y_train=y_train,
         meta_train=meta_train,
         random_state=random_state,
+        groups_train=group_keys[train_idx],
     )
 
     lr_pred = lr_pipeline.predict(X_base_test)
@@ -612,21 +845,29 @@ def train_intermediate_models_for_model(
     xgb_metrics = evaluate_predictions(y_test, xgb_pred, xgb_prob)
     xgb_subgroups = evaluate_by_source_dataset(y_test, xgb_pred, xgb_prob, meta_test)
 
-    # Also evaluate pure intermediate-layer linear probe (best single layer on train CV) for diagnostic transparency
+    # Evaluate best single debiased resp_mean probe on the grouped test split
     best_single = sweep_results["best_by_mode"].get("resp_mean", {})
     single_probe_metrics: Dict[str, Any] = {}
     if best_single:
         bl = best_single["layer"]
         bc = best_single["best_C"]
-        sp_pipe = _build_probe_pipeline(C=bc, random_state=random_state)
         X_sp = pools["resp_mean"][:, bl - 1, :].astype(np.float32)
-        sp_pipe.fit(X_sp[train_idx], y_np[train_idx])
-        sp_prob = sp_pipe.predict_proba(X_sp[test_idx])[:, 1]
+        sp_probe = _fit_single_probe(
+            X_sp[sweep_train_idx],
+            y_np[sweep_train_idx],
+            C=bc,
+            nuisance_arrays=[nz[sweep_train_idx] for nz in nuisance_all],
+            inlp_iters=5,
+            random_state=random_state,
+        )
+        sp_logits = _score_single_probe(X_sp[test_idx], sp_probe)
+        sp_prob = 1.0 / (1.0 + np.exp(-np.clip(sp_logits, -30.0, 30.0)))
         sp_pred = (sp_prob >= 0.5).astype(int)
         single_probe_metrics = {
             "layer": bl,
             "pool_mode": "resp_mean",
             "C": bc,
+            "debiased_inlp": True,
             "overall": evaluate_predictions(y_test, sp_pred, sp_prob),
             "subgroups": evaluate_by_source_dataset(y_test, sp_pred, sp_prob, meta_test),
         }
@@ -641,7 +882,6 @@ def train_intermediate_models_for_model(
 
     lr_deltas: Dict[str, float] = {}
     xgb_deltas: Dict[str, float] = {}
-    old_data: Optional[Dict[str, Any]] = None
     if old_results_path is not None and Path(old_results_path).exists():
         with open(old_results_path, "r", encoding="utf-8") as f:
             old_data = json.load(f)
@@ -681,14 +921,16 @@ def train_intermediate_models_for_model(
     results = {
         "model_id": model_id,
         "model_slug": slug,
+        "split_protocol": "stratified_group_kfold_by_prompt",
+        "debiasing": "inlp_style_balanced_tqa_fever_resp_mean_only",
         "training_time_s": round(elapsed_s, 2),
         "train_samples": int(len(X_base_train)),
         "test_samples": int(len(X_base_test)),
         "total_features": len(feature_columns),
         "feature_breakdown": {
             "universal_core": len(UNIVERSAL_CORE_FEATURES),
-            "intermediate_logit_lens_and_geometry": len(inter_scalar_cols),
-            "intermediate_hidden_probes": len(df_probe_train.columns),
+            "intermediate_relative_logit_lens": len(rel_ll_cols),
+            "intermediate_debiased_resp_mean_probes": len(df_probe_train.columns),
         },
         "selected_probe_specs": [
             {"layer": l, "pool_mode": m, "C": c} for l, m, c in layer_c_specs

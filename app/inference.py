@@ -258,6 +258,9 @@ def extract_intermediate_live_features(
         device=device,
     )
     probe_features = score_with_probe_bundle(pooled_vectors, probe_bundle)
+    allowed_scalars = probe_bundle.get("intermediate_scalar_columns")
+    if allowed_scalars is not None:
+        scalar_features = {k: scalar_features[k] for k in allowed_scalars if k in scalar_features}
     combined: Dict[str, float] = {}
     combined.update(scalar_features)
     combined.update(probe_features)
@@ -881,7 +884,26 @@ def compute_feature_contributions(
         "mean_pairwise_entailment": "NLI Entailment Agreement",
         "mean_pairwise_contradiction": "NLI Contradiction Frequency",
         "nli_disagreement": "Composite NLI Disagreement Index",
+        "probe_mean_logit": "Debiased Layer-Probe Mean Logit",
+        "probe_std_logit": "Debiased Layer-Probe Dispersion (Std)",
     }
+    for feat in active_features:
+        if feat not in feature_display_names:
+            if feat.startswith("probe_resp_mean_l") and feat.endswith("_logit"):
+                layer_tag = feat.replace("probe_resp_mean_l", "").replace("_logit", "")
+                feature_display_names[feat] = f"Layer {layer_tag} Debiased Hidden Probe"
+            elif "_kl_final_to_layer" in feat:
+                layer_tag = feat.split("_")[0].upper()
+                feature_display_names[feat] = f"{layer_tag} KL Divergence to Final"
+            elif "_js_div_to_final" in feat:
+                layer_tag = feat.split("_")[0].upper()
+                feature_display_names[feat] = f"{layer_tag} JS Divergence to Final"
+            elif "_log_prob_gain" in feat:
+                layer_tag = feat.split("_")[0].upper()
+                feature_display_names[feat] = f"{layer_tag} Log-Prob Gain to Final"
+            elif "_prob_gain" in feat:
+                layer_tag = feat.split("_")[0].upper()
+                feature_display_names[feat] = f"{layer_tag} Prob Gain to Final"
 
     X = pd.DataFrame([[feature_vector[f] for f in active_features]], columns=active_features)
 

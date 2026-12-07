@@ -216,6 +216,62 @@ def test_leak_free_layer_sweep_and_probe_bundle():
         assert abs(scored[col] - float(df_te.iloc[0][col])) < 1e-4
 
 
+def test_inlp_debiased_probes_and_relative_logit_lens():
+    from src.training.intermediate_models import (
+        build_prompt_group_keys,
+        get_relative_logit_lens_columns,
+    )
+
+    rng = np.random.default_rng(7)
+    n_total, n_layers, hidden_dim = 120, 6, 16
+    y = np.array([0, 1] * (n_total // 2), dtype=np.int64)
+    sources = np.array(["halueval", "truthfulqa", "fever"] * (n_total // 3))
+    prompts = np.array([f"q_{i // 3}" for i in range(n_total)])
+    ids = np.array([f"id_{i}" for i in range(n_total)])
+
+    group_keys = build_prompt_group_keys(sources, prompts, ids)
+    assert group_keys[1] == "q_0" and group_keys[0] == "id_0" and group_keys[2] == "id_2"
+
+    # Inject true signal in dim 0 and a strong nuisance bias in dim 1 correlated with ends_dot
+    ends_dot = np.where(sources == "halueval", y, rng.integers(0, 2, size=n_total))
+    resp_mean = rng.normal(0, 0.5, size=(n_total, n_layers, hidden_dim)).astype(np.float16)
+    resp_mean[:, 3, 0] += (y * 2.0 - 1.0).astype(np.float16)
+    resp_mean[:, 3, 1] += (ends_dot * 4.0 - 2.0).astype(np.float16)
+    pools = {"resp_mean": resp_mean}
+
+    train_idx = np.arange(0, 90)
+    test_idx = np.arange(90, 120)
+    df_tr, df_te, bundle = fit_and_extract_probe_features(
+        pools=pools,
+        train_indices=train_idx,
+        test_indices=test_idx,
+        y_all=y,
+        sources_all=sources,
+        layer_c_specs=[(4, "resp_mean", 0.05)],
+        n_splits=3,
+        random_state=42,
+        groups_all=group_keys,
+        nuisance_all=[ends_dot],
+        probe_fit_mask_all=(sources != "halueval"),
+        inlp_iters=5,
+        include_prob_features=False,
+        include_max_logit=False,
+    )
+    assert list(df_tr.columns) == ["probe_resp_mean_l4_logit", "probe_mean_logit", "probe_std_logit"]
+    assert bundle["debiased_inlp"] is True
+
+    live_vecs = {"resp_mean_l4": resp_mean[test_idx[0], 3, :].astype(np.float32)}
+    scored = score_with_probe_bundle(live_vecs, bundle)
+    for col in df_te.columns:
+        assert abs(scored[col] - float(df_te.iloc[0][col])) < 1e-4
+
+    rel = get_relative_logit_lens_columns([
+        "l6_mean_log_prob", "l6_kl_final_to_layer", "l6_js_div_to_final",
+        "l6_log_prob_gain", "l6_prob_gain", "l6_hidden_norm_std",
+    ])
+    assert rel == ["l6_kl_final_to_layer", "l6_js_div_to_final", "l6_log_prob_gain", "l6_prob_gain"]
+
+
 def test_intermediate_model_dir_isolated_from_legacy():
     legacy_dir = get_saved_model_dir("Qwen/Qwen3.5-0.8B")
     inter_dir = get_intermediate_saved_model_dir("Qwen/Qwen3.5-0.8B")
@@ -299,7 +355,7 @@ def test_get_cached_models_switches_detector_mode():
 
     assert DEFAULT_DETECTOR_MODEL_TYPE == "standard"
     assert [m["slug"] for m in DETECTOR_MODEL_TYPES] == ["standard", "intermediate"]
-    assert get_detector_mode_specs("intermediate")["short_label"] == "92-FEATURE PROBING"
+    assert get_detector_mode_specs("intermediate")["short_label"] == "40-FEATURE PROBING"
 
     std_lr, std_xgb = MagicMock(name="std_lr"), MagicMock(name="std_xgb")
     int_lr, int_xgb = MagicMock(name="int_lr"), MagicMock(name="int_xgb")
@@ -364,3 +420,145 @@ def test_sidebar_detector_model_toggle_in_app():
     at.sidebar.button(key="sidebar_detector_standard").click().run()
     assert not at.exception
     assert at.session_state["detector_model_type"] == "standard"
+
+
+def test_dual_detector_mode_session_history_and_specs(monkeypatch):
+    import csv
+    import io
+    from streamlit.testing.v1 import AppTest
+    import app.session as session_mod
+    from app.config import format_detector_mode_label, get_model_specs
+    from app.session import (
+        init_session,
+        record_detector_activity,
+        record_benchmark_activity,
+        get_session_history,
+        get_session_analytics,
+        export_history_to_csv,
+    )
+
+    monkeypatch.setattr(session_mod.st, "session_state", {})
+
+    std_meta = format_detector_mode_label("standard")
+    int_meta = format_detector_mode_label("intermediate")
+    assert std_meta["slug"] == "standard"
+    assert std_meta["label"] == "Universal Core (19F)"
+    assert std_meta["feature_count"] == 19
+    assert int_meta["slug"] == "intermediate"
+    assert int_meta["label"] == "Intermediate Probing (40F)"
+    assert int_meta["feature_count"] == 40
+
+    for model_name in ["Qwen 3.5 (0.8B)", "Llama 3.2 (1B Instruct)", "Gemma 3 (1B IT)"]:
+        s_spec = get_model_specs(model_name, detector_type="standard")
+        i_spec = get_model_specs(model_name, detector_type="intermediate")
+        assert s_spec["roc_val"] != i_spec["roc_val"]
+        assert s_spec["acc_val"] != i_spec["acc_val"]
+        assert s_spec["p_count"] == i_spec["p_count"]
+
+    init_session(force_new=True)
+    rec_std = record_detector_activity(
+        prompt="What is the capital of France?",
+        result={
+            "generated_response": "Paris.",
+            "predicted_risk_xgb": 0.10,
+            "predicted_risk_lr": 0.14,
+            "predicted_risk_combined": 0.12,
+            "probing_mode": "standard",
+            "feature_vector": [0.1] * 19,
+            "intermediate_features": {},
+            "total_latency_ms": 500.0,
+            "internal_signals": {"num_tokens": 2, "perplexity": 1.2, "mean_entropy": 0.2},
+        },
+        model_name="Qwen 3.5 (0.8B)",
+    )
+    assert rec_std["probing_mode"] == "standard"
+    assert rec_std["detector_label"] == "Universal Core (19F)"
+    assert rec_std["telemetry"]["feature_vector_len"] == 19
+
+    rec_int = record_detector_activity(
+        prompt="Who wrote The Odyssey?",
+        result={
+            "generated_response": "Homer.",
+            "predicted_risk_xgb": 0.16,
+            "predicted_risk_lr": 0.20,
+            "predicted_risk_combined": 0.18,
+            "probing_mode": "intermediate",
+            "feature_vector": [0.1] * 19,
+            "intermediate_features": {f"inter_{i}": 0.2 for i in range(21)},
+            "total_latency_ms": 600.0,
+            "internal_signals": {"num_tokens": 2, "perplexity": 1.3, "mean_entropy": 0.25},
+        },
+        model_name="Qwen 3.5 (0.8B)",
+    )
+    assert rec_int["probing_mode"] == "intermediate"
+    assert rec_int["detector_label"] == "Intermediate Probing (40F)"
+    assert rec_int["telemetry"]["feature_vector_len"] == 40
+
+    rec_bm = record_benchmark_activity(
+        prompt="Compare Paris and Rome",
+        benchmark_results={
+            "Qwen 3.5 (0.8B)": {
+                "generated_response": "Paris and Rome.",
+                "predicted_risk_xgb": 0.14,
+                "predicted_risk_lr": 0.16,
+                "predicted_risk_combined": 0.15,
+                "probing_mode": "intermediate",
+                "feature_vector": [0.1] * 19,
+                "intermediate_features": {f"inter_{i}": 0.2 for i in range(21)},
+                "total_latency_ms": 700.0,
+                "internal_signals": {"num_tokens": 4, "perplexity": 1.4, "mean_entropy": 0.3},
+            }
+        },
+        probing_mode="intermediate",
+    )
+    assert rec_bm["probing_mode"] == "intermediate"
+    assert rec_bm["detector_label"] == "Intermediate Probing (40F)"
+    assert rec_bm["model_summaries"][0]["probing_mode"] == "intermediate"
+
+    analytics = get_session_analytics()
+    assert analytics["total_checks"] == 3
+    assert analytics["standard_count"] == 1
+    assert analytics["intermediate_count"] == 2
+
+    csv_text = export_history_to_csv()
+    rows = list(csv.reader(io.StringIO(csv_text)))
+    assert "Detector Mode" in rows[0]
+    mode_idx = rows[0].index("Detector Mode")
+    exported_modes = [r[mode_idx] for r in rows[1:]]
+    assert "Universal Core (19F)" in exported_modes
+    assert "Intermediate Probing (40F)" in exported_modes
+
+    # Verify Streamlit views render cleanly in both detector modes (including populated History cards)
+    from pathlib import Path
+
+    history_snapshot = get_session_history()
+    monkeypatch.undo()
+
+    app_path = str(Path(__file__).resolve().parents[1] / "app" / "app.py")
+    at = AppTest.from_file(app_path, default_timeout=20)
+    at.run()
+    assert not at.exception
+    at.session_state["history"] = history_snapshot
+    at.sidebar.button(key="sidebar_nav_history").click().run()
+    assert not at.exception
+
+    mode_filter = [sb for sb in at.selectbox if sb.key == "hist_detector_filter"]
+    assert len(mode_filter) == 1
+    mode_filter[0].set_value("Intermediate Probing (40F)").run()
+    assert not at.exception
+    mode_filter[0].set_value("Universal Core (19F)").run()
+    assert not at.exception
+    mode_filter[0].set_value("All Detectors").run()
+    assert not at.exception
+
+    for slug in ["benchmark_mode", "system_health"]:
+        at.sidebar.button(key=f"sidebar_nav_{slug}").click().run()
+        assert not at.exception
+
+    at.sidebar.button(key="sidebar_detector_intermediate").click().run()
+    assert not at.exception
+    assert at.session_state["detector_model_type"] == "intermediate"
+
+    for slug in ["benchmark_mode", "history", "system_health", "detector"]:
+        at.sidebar.button(key=f"sidebar_nav_{slug}").click().run()
+        assert not at.exception
