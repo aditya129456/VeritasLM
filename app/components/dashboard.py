@@ -18,21 +18,32 @@ from app.inference import UNIVERSAL_CORE_FEATURES
 from app.session import calculate_confidence_score
 
 
-def render_idle_overview(use_intermediate_probing: bool = False):
+def render_idle_overview(use_intermediate_probing: bool = False, detector_mode: Optional[str] = None):
     """
     Render clean, professional system readiness dashboard when no query has been run yet.
     Highlights the primary defense pillars and active detector mode without visual clutter.
     """
+    resolved_mode = str(detector_mode or ("intermediate" if use_intermediate_probing else "standard")).lower()
     st.markdown("<hr style='margin: 24px 0 18px 0;'>", unsafe_allow_html=True)
     st.markdown('<div class="section-kicker">SYSTEM STATUS · READY FOR ANALYSIS</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-title">Hallucination Defense Architecture Overview</div>', unsafe_allow_html=True)
 
-    lead_desc = (
-        "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. "
-        "Active mode fuses the <strong>19 Universal Core</strong> features with <strong>21 debiased intermediate-layer &amp; relative logit-lens features</strong> (40 features total)."
-        if use_intermediate_probing
-        else "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. Three complementary defense channels compute a unified 19-dimensional signal vector calibrated against 4,000 multi-domain benchmarks."
-    )
+    if resolved_mode == "both":
+        lead_desc = (
+            "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. "
+            "Active <strong>Dual Mode (19F + 40F)</strong> runs both the <strong>Universal Core (19F)</strong> and "
+            "<strong>Intermediate Probing (40F)</strong> detectors simultaneously on one shared generation pass for side-by-side comparison."
+        )
+    elif resolved_mode == "intermediate":
+        lead_desc = (
+            "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. "
+            "Active mode fuses the <strong>19 Universal Core</strong> features with <strong>21 debiased intermediate-layer &amp; relative logit-lens features</strong> (40 features total)."
+        )
+    else:
+        lead_desc = (
+            "VeritasLM intercepts generative LLM outputs and subjects each response to a 15-stage neural verification pipeline. "
+            "Three complementary defense channels compute a unified 19-dimensional signal vector calibrated against 4,000 multi-domain benchmarks."
+        )
 
     st.markdown(
         f"""
@@ -104,17 +115,22 @@ def render_dashboard(
     threshold_high: int,
     is_evidence_mode: bool = False,
     use_intermediate_probing: Optional[bool] = None,
+    detector_mode: Optional[str] = None,
 ):
     """
     Render Observability Telemetry & Neural Risk HUD Dashboard.
     When idle, shows system readiness. When executed, puts critical summary
     (Generation Output & Primary Verdict HUD) first, followed by organized tabbed inspectors.
     """
+    active_mode = str(
+        detector_mode
+        or st.session_state.get("detector_model_type", "intermediate" if use_intermediate_probing else "standard")
+    ).lower()
     if use_intermediate_probing is None:
-        use_intermediate_probing = (st.session_state.get("detector_model_type", "standard") == "intermediate")
+        use_intermediate_probing = (active_mode in ("intermediate", "both"))
 
     if res is None:
-        render_idle_overview(use_intermediate_probing=bool(use_intermediate_probing))
+        render_idle_overview(use_intermediate_probing=bool(use_intermediate_probing), detector_mode=active_mode)
         return
 
     st.markdown("<hr style='margin: 24px 0 16px 0;'>", unsafe_allow_html=True)
@@ -260,14 +276,17 @@ def render_dashboard(
 
     st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
-    is_intermediate = (res.get("probing_mode") == "intermediate")
+    res_mode = str(res.get("probing_mode", "standard")).lower()
+    is_dual = (res_mode == "both") and bool(res.get("dual_detector_results"))
+    is_intermediate = res_mode in ("intermediate", "both")
     inter_features = res.get("intermediate_features") or {}
     total_feature_count = len(UNIVERSAL_CORE_FEATURES) + len(inter_features) if is_intermediate else len(UNIVERSAL_CORE_FEATURES)
-    detector_desc = (
-        f"Intermediate Probing ({total_feature_count} Features)"
-        if is_intermediate
-        else "Phase 14 Universal Core (19 Features)"
-    )
+    if is_dual:
+        detector_desc = f"Dual Consensus (19F Core + {total_feature_count}F Probing)"
+    elif is_intermediate:
+        detector_desc = f"Intermediate Probing ({total_feature_count} Features)"
+    else:
+        detector_desc = "Phase 14 Universal Core (19 Features)"
 
     # Tier 2: Component Model & Predictive Uncertainty Telemetry (3 Wide Columns)
     s_col1, s_col2, s_col3 = st.columns(3, gap="medium")
@@ -350,6 +369,85 @@ def render_dashboard(
         """,
         unsafe_allow_html=True,
     )
+
+    if is_dual:
+        dual_res = res.get("dual_detector_results", {})
+        std_b = dual_res.get("standard", {})
+        int_b = dual_res.get("intermediate", {})
+        if std_b and int_b:
+            def _branch_style(prob_pct: float):
+                if prob_pct < low_cut:
+                    return "Faithful", "var(--emerald-text)", "live-badge-emerald"
+                if prob_pct >= high_cut:
+                    return "High Risk", "var(--rose-text)", "live-badge-rose"
+                return "Uncertain", "var(--amber-text)", "live-badge-amber"
+
+            s_comb = float(std_b.get("combined_probability", 0.0)) * 100.0
+            s_xgb = float(std_b.get("xgb_probability", 0.0)) * 100.0
+            s_lr = float(std_b.get("lr_probability", 0.0)) * 100.0
+            s_conf = calculate_confidence_score(s_comb / 100.0)
+            s_tier, s_col, s_badge = _branch_style(s_comb)
+
+            i_comb = float(int_b.get("combined_probability", 0.0)) * 100.0
+            i_xgb = float(int_b.get("xgb_probability", 0.0)) * 100.0
+            i_lr = float(int_b.get("lr_probability", 0.0)) * 100.0
+            i_conf = calculate_confidence_score(i_comb / 100.0)
+            i_tier, i_col, i_badge = _branch_style(i_comb)
+
+            delta_40_vs_19 = i_comb - s_comb
+            agree_text = "DETECTORS AGREE" if s_tier == i_tier else "VERDICT DIVERGENCE"
+            agree_cls = "live-badge-emerald" if s_tier == i_tier else "live-badge-amber"
+
+            st.markdown(
+                f"""
+                <div style="display: flex; align-items: center; gap: 8px; margin: 6px 0 10px 0; flex-wrap: wrap;">
+                    <span class="section-kicker" style="margin: 0;">DUAL DETECTOR COMPARISON (19F CORE VS 40F PROBING)</span>
+                    <span class="live-badge {agree_cls}" style="font-size: 10px; padding: 1.5px 7px;">{agree_text}</span>
+                    <span class="live-badge live-badge-zinc" style="font-size: 10px; padding: 1.5px 7px;">Δ (40F − 19F): {delta_40_vs_19:+.1f}%</span>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+            d_col1, d_col2 = st.columns(2, gap="medium")
+            with d_col1:
+                st.markdown(
+                    f"""
+                    <div class="hud-card" style="border-left: 3.5px solid {s_col}; min-height: 102px;">
+                        <div class="hud-label-row">
+                            <span class="hud-label">OLD DETECTOR · UNIVERSAL CORE (19F)</span>
+                            <span class="live-badge {s_badge}" style="font-size: 10px; padding: 1.5px 7px;">{s_tier.upper()}</span>
+                        </div>
+                        <div class="hud-value-row" style="margin: 4px 0;">
+                            <span class="hud-value" style="font-size: 26px; color: {s_col};">{s_comb:.1f}%</span>
+                            <span class="live-badge live-badge-zinc" style="font-size: 10px; padding: 1.5px 6px; margin-left: 6px;">{s_conf:.1f}% CONF</span>
+                        </div>
+                        <div class="hud-desc" style="font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);">
+                            XGB: {s_xgb:.1f}% · LR: {s_lr:.1f}% · 19 Output/SC/NLI Signals
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            with d_col2:
+                st.markdown(
+                    f"""
+                    <div class="hud-card" style="border-left: 3.5px solid {i_col}; min-height: 102px;">
+                        <div class="hud-label-row">
+                            <span class="hud-label">NEW DETECTOR · INTERMEDIATE PROBING (40F)</span>
+                            <span class="live-badge {i_badge}" style="font-size: 10px; padding: 1.5px 7px;">{i_tier.upper()}</span>
+                        </div>
+                        <div class="hud-value-row" style="margin: 4px 0;">
+                            <span class="hud-value" style="font-size: 26px; color: {i_col};">{i_comb:.1f}%</span>
+                            <span class="live-badge live-badge-cyan" style="font-size: 10px; padding: 1.5px 6px; margin-left: 6px;">{i_conf:.1f}% CONF</span>
+                        </div>
+                        <div class="hud-desc" style="font-family: var(--font-mono); font-size: 11px; color: var(--text-muted);">
+                            XGB: {i_xgb:.1f}% · LR: {i_lr:.1f}% · 19 Core + 21 Debiased Probes
+                        </div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+            st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
 
 
     # ==========================================================================
@@ -466,7 +564,23 @@ def render_dashboard(
 
     # --- TAB 2: Feature Attribution (Tree SHAP) ---
     with tabs[1]:
-        base_val = res.get("shap_base_value", 0.0)
+        dual_shap_source = res.get("dual_detector_results") or {}
+        if is_dual and dual_shap_source:
+            shap_det_choice = st.radio(
+                "Inspect Tree SHAP Attributions For",
+                options=["Intermediate Probing (40F)", "Universal Core (19F)"],
+                horizontal=True,
+                key="tab_shap_dual_detector",
+            )
+            chosen_branch = dual_shap_source.get(
+                "intermediate" if "40F" in shap_det_choice else "standard", {}
+            )
+            base_val = chosen_branch.get("shap_base_value", res.get("shap_base_value", 0.0))
+            feature_contribs = chosen_branch.get("feature_contributions", res.get("feature_contributions", []))
+        else:
+            base_val = res.get("shap_base_value", 0.0)
+            feature_contribs = res.get("feature_contributions", [])
+
         st.markdown(
             f"""
             <div style="font-size: 13px; color: var(--text-secondary); margin-bottom: 12px;">
@@ -480,7 +594,6 @@ def render_dashboard(
             unsafe_allow_html=True,
         )
 
-        feature_contribs = res.get("feature_contributions", [])
         if feature_contribs:
             c_filter = st.radio(
                 "Filter Attributions",
@@ -777,6 +890,7 @@ def render_dashboard(
                 "low_cutoff": low_cut,
                 "high_cutoff": high_cut,
             },
+            "dual_detector_results": res.get("dual_detector_results"),
             "feature_vector": res["feature_vector"],
             "intermediate_features": inter_features,
             "stage_latencies_ms": timing_data,
@@ -786,6 +900,19 @@ def render_dashboard(
         export_fmt = st.session_state.get("pref_export_format", "JSON (AST & Logits)")
 
         with export_col1:
+            dual_export_cols: Dict[str, Any] = {}
+            if is_dual:
+                d_res = res.get("dual_detector_results") or {}
+                d_std = d_res.get("standard", {})
+                d_int = d_res.get("intermediate", {})
+                dual_export_cols = {
+                    "std_19f_combined_probability": d_std.get("combined_probability", 0.0),
+                    "std_19f_xgb_probability": d_std.get("xgb_probability", 0.0),
+                    "std_19f_lr_probability": d_std.get("lr_probability", 0.0),
+                    "inter_40f_combined_probability": d_int.get("combined_probability", 0.0),
+                    "inter_40f_xgb_probability": d_int.get("xgb_probability", 0.0),
+                    "inter_40f_lr_probability": d_int.get("lr_probability", 0.0),
+                }
             export_row = {
                 "prompt": eval_prompt,
                 "generated_response": res["generated_response"],
@@ -797,6 +924,7 @@ def render_dashboard(
                 "lr_probability": lr_prob,
                 "risk_tier": current_tier,
                 "model_id": active_model_id,
+                **dual_export_cols,
                 **res["feature_vector"],
                 **(inter_features if is_intermediate and inter_features else {}),
             }

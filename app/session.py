@@ -80,6 +80,62 @@ def calculate_confidence_score(risk_prob: float) -> float:
     return round(conf_pct, 1)
 
 
+def _resolve_mode_slug(raw_mode: Any) -> str:
+    """Normalize detector probing mode ('standard', 'intermediate', or 'both')."""
+    mode = str(raw_mode or "standard").strip().lower()
+    return mode if mode in ("standard", "intermediate", "both") else "standard"
+
+
+def _detector_label_for_mode(mode_slug: str) -> str:
+    """Return canonical display label for a detector probing mode."""
+    if mode_slug == "both":
+        return "Dual Detectors (19F + 40F)"
+    if mode_slug == "intermediate":
+        return "Intermediate Probing (40F)"
+    return "Universal Core (19F)"
+
+
+def _classify_tier(risk_pct: float, threshold_low: float, threshold_high: float) -> tuple:
+    """Classify risk percentage into (tier_name, tier_color)."""
+    if risk_pct < float(threshold_low):
+        return "Faithful", "emerald"
+    if risk_pct >= float(threshold_high):
+        return "High Risk", "rose"
+    return "Indeterminate", "amber"
+
+
+def _build_dual_summary(
+    result: Dict[str, Any],
+    threshold_low: float,
+    threshold_high: float,
+) -> Optional[Dict[str, Any]]:
+    """Extract compact per-detector metrics when dual_detector_results is present."""
+    dual = result.get("dual_detector_results")
+    if not isinstance(dual, dict) or not dual:
+        return None
+    summary: Dict[str, Any] = {}
+    for branch in ("standard", "intermediate"):
+        b_data = dual.get(branch)
+        if not isinstance(b_data, dict):
+            continue
+        comb_val = float(b_data.get("combined_probability", 0.0) or 0.0)
+        xgb_val = float(b_data.get("xgb_probability", 0.0) or 0.0)
+        lr_val = float(b_data.get("lr_probability", 0.0) or 0.0)
+        comb_pct = round(comb_val * 100.0, 1)
+        b_tier, b_color = _classify_tier(comb_pct, threshold_low, threshold_high)
+        summary[branch] = {
+            "label": b_data.get("label", _detector_label_for_mode(branch)),
+            "feature_count": int(b_data.get("feature_count", 40 if branch == "intermediate" else 19)),
+            "combined_risk_pct": comb_pct,
+            "xgb_risk_pct": round(xgb_val * 100.0, 1),
+            "lr_risk_pct": round(lr_val * 100.0, 1),
+            "confidence_pct": calculate_confidence_score(comb_val),
+            "tier": b_tier,
+            "tier_color": b_color,
+        }
+    return summary or None
+
+
 def record_detector_activity(
     prompt: str,
     result: Dict[str, Any],
@@ -119,15 +175,7 @@ def record_detector_activity(
     conf_pct = calculate_confidence_score(combined_val)
 
     # Classify tier based on operational thresholds
-    if risk_pct < float(threshold_low):
-        tier = "Faithful"
-        tier_color = "emerald"
-    elif risk_pct >= float(threshold_high):
-        tier = "High Risk"
-        tier_color = "rose"
-    else:
-        tier = "Indeterminate"
-        tier_color = "amber"
+    tier, tier_color = _classify_tier(risk_pct, threshold_low, threshold_high)
 
     clean_prompt = str(prompt).strip()
     clean_context = str(context).strip() if context else ""
@@ -142,10 +190,11 @@ def record_detector_activity(
 
     record_id = f"REC-{len(st.session_state.get('history', [])) + 1:03d}-{uuid.uuid4().hex[:4].upper()}"
 
-    probing_mode = "intermediate" if str(result.get("probing_mode", "standard")).lower() == "intermediate" else "standard"
-    detector_label = "Intermediate Probing (40F)" if probing_mode == "intermediate" else "Universal Core (19F)"
+    probing_mode = _resolve_mode_slug(result.get("probing_mode", "standard"))
+    detector_label = _detector_label_for_mode(probing_mode)
     core_len = len(result.get("feature_vector", []) or [])
-    inter_len = len(result.get("intermediate_features", {}) or {}) if probing_mode == "intermediate" else 0
+    inter_len = len(result.get("intermediate_features", {}) or {}) if probing_mode in ("intermediate", "both") else 0
+    dual_summary = _build_dual_summary(result, threshold_low, threshold_high)
 
     record: Dict[str, Any] = {
         "id": record_id,
@@ -187,10 +236,12 @@ def record_detector_activity(
             "generated_response": generated_text,
             "risk_level": result.get("risk_level", tier.upper().replace(" ", "_")),
             "probing_mode": probing_mode,
+            "dual_detector_summary": dual_summary,
         },
         "model": model_name,
         "probing_mode": probing_mode,
         "detector_label": detector_label,
+        "dual_detector_summary": dual_summary,
         "tier": tier,
         "time": now.strftime("%I:%M %p"),
         "internal_signals": internal_signals,
@@ -276,11 +327,13 @@ def record_benchmark_activity(
         risk_values.append(comb_risk_pct)
         conf_values.append(conf_pct)
 
-        m_mode = "intermediate" if str(res.get("probing_mode") or probing_mode or "standard").lower() == "intermediate" else "standard"
+        m_mode = _resolve_mode_slug(res.get("probing_mode") or probing_mode or "standard")
+        m_dual = _build_dual_summary(res, threshold_low, threshold_high)
         model_summaries.append({
             "model_name": m_name,
             "probing_mode": m_mode,
-            "detector_label": "Intermediate Probing (40F)" if m_mode == "intermediate" else "Universal Core (19F)",
+            "detector_label": _detector_label_for_mode(m_mode),
+            "dual_detector_summary": m_dual,
             "tier": m_tier,
             "tier_color": m_tier_color,
             "combined_risk_pct": comb_risk_pct,
@@ -315,12 +368,10 @@ def record_benchmark_activity(
         overall_tier = "Indeterminate"
         overall_tier_color = "amber"
 
-    resolved_mode = (
-        "intermediate"
-        if str(probing_mode or (model_summaries[0].get("probing_mode") if model_summaries else "standard")).lower() == "intermediate"
-        else "standard"
+    resolved_mode = _resolve_mode_slug(
+        probing_mode or (model_summaries[0].get("probing_mode") if model_summaries else "standard")
     )
-    resolved_det_label = "Intermediate Probing (40F)" if resolved_mode == "intermediate" else "Universal Core (19F)"
+    resolved_det_label = _detector_label_for_mode(resolved_mode)
 
     record_id = f"BM-{len(st.session_state.get('history', [])) + 1:03d}-{uuid.uuid4().hex[:4].upper()}"
 
@@ -399,6 +450,7 @@ def get_session_analytics() -> Dict[str, Any]:
             "indeterminate_count": 0,
             "standard_count": 0,
             "intermediate_count": 0,
+            "both_count": 0,
             "faithful_pct": 0.0,
             "high_risk_pct": 0.0,
             "avg_risk_pct": 0.0,
@@ -409,8 +461,9 @@ def get_session_analytics() -> Dict[str, Any]:
     faithful_cnt = sum(1 for r in history if r.get("tier") == "Faithful")
     high_risk_cnt = sum(1 for r in history if r.get("tier") == "High Risk")
     indet_cnt = total - faithful_cnt - high_risk_cnt
-    inter_cnt = sum(1 for r in history if str(r.get("probing_mode", "standard")).lower() == "intermediate")
-    std_cnt = total - inter_cnt
+    inter_cnt = sum(1 for r in history if _resolve_mode_slug(r.get("probing_mode", "standard")) == "intermediate")
+    both_cnt = sum(1 for r in history if _resolve_mode_slug(r.get("probing_mode", "standard")) == "both")
+    std_cnt = total - inter_cnt - both_cnt
 
     avg_risk = sum(float(r.get("risk_pct", 0.0)) for r in history) / total
     avg_conf = sum(float(r.get("confidence_score", 75.0)) for r in history) / total
@@ -429,6 +482,7 @@ def get_session_analytics() -> Dict[str, Any]:
         "indeterminate_count": indet_cnt,
         "standard_count": std_cnt,
         "intermediate_count": inter_cnt,
+        "both_count": both_cnt,
         "faithful_pct": round((faithful_cnt / total) * 100.0, 1),
         "high_risk_pct": round((high_risk_cnt / total) * 100.0, 1),
         "avg_risk_pct": round(avg_risk, 1),
@@ -502,15 +556,26 @@ def export_history_to_csv() -> str:
         "Tokens",
         "Latency ms",
         "Generated Response",
+        "19F Core Risk Pct",
+        "40F Probing Risk Pct",
     ])
 
     for r in history:
         input_data = r.get("input", {})
         result_data = r.get("result", {})
         telemetry = r.get("telemetry", {})
-        mode_slug = str(r.get("probing_mode", "standard")).lower()
-        det_label = r.get("detector_label") or (
-            "Intermediate Probing (40F)" if mode_slug == "intermediate" else "Universal Core (19F)"
+        mode_slug = _resolve_mode_slug(r.get("probing_mode", "standard"))
+        det_label = r.get("detector_label") or _detector_label_for_mode(mode_slug)
+        dual_sum = r.get("dual_detector_summary") or result_data.get("dual_detector_summary") or {}
+        std_pct_csv = (
+            dual_sum.get("standard", {}).get("combined_risk_pct", "")
+            if mode_slug == "both"
+            else (r.get("combined_risk_pct", r.get("risk_pct", "")) if mode_slug == "standard" else "")
+        )
+        inter_pct_csv = (
+            dual_sum.get("intermediate", {}).get("combined_risk_pct", "")
+            if mode_slug == "both"
+            else (r.get("combined_risk_pct", r.get("risk_pct", "")) if mode_slug == "intermediate" else "")
         )
 
         writer.writerow([
@@ -529,6 +594,8 @@ def export_history_to_csv() -> str:
             telemetry.get("tokens", ""),
             telemetry.get("latency_ms", ""),
             result_data.get("generated_response", ""),
+            std_pct_csv,
+            inter_pct_csv,
         ])
 
     return output.getvalue()

@@ -35,17 +35,24 @@ def render_system_health_view(
     cpu_display: Optional[str] = None,
     configure_dialog_fn: Optional[Any] = None,
     use_intermediate_probing: Optional[bool] = None,
+    detector_mode: Optional[str] = None,
 ):
     """
     Render the comprehensive System Health, Model Registry, and Epistemic Watchdog view.
     Strictly detection-based metrics; accurately tracks user-selected compute hardware (CUDA vs CPU).
     """
+    active_mode = str(
+        detector_mode
+        or st.session_state.get("detector_model_type", "intermediate" if use_intermediate_probing else "standard")
+    ).lower()
+    if active_mode not in ("standard", "intermediate", "both"):
+        active_mode = "standard"
     if use_intermediate_probing is None:
-        use_intermediate_probing = (st.session_state.get("detector_model_type", "standard") == "intermediate")
+        use_intermediate_probing = (active_mode in ("intermediate", "both"))
     session_id = get_session_id()
     history = get_session_history()
     analytics = get_session_analytics()
-    active_specs = get_model_specs(selected_model_name)
+    active_specs = get_model_specs(selected_model_name, detector_type=active_mode)
 
     # --------------------------------------------------------------------------
     # Hardware & Runtime Engine Resolution
@@ -145,8 +152,8 @@ def render_system_health_view(
             </div>
             <div class="health-kpi-card">
                 <div class="health-kpi-label">FEATURE MATRIX</div>
-                <div class="health-kpi-value text-cyan">{"40 Probing Signals" if use_intermediate_probing else "19 Canonical Signals"}</div>
-                <div class="health-kpi-sub">{"Intermediate-Layer Probing Active" if use_intermediate_probing else "Universal Core Extractor Active"}</div>
+                <div class="health-kpi-value text-cyan">{"Dual (19F + 40F)" if active_mode == "both" else ("40 Probing Signals" if active_mode == "intermediate" else "19 Canonical Signals")}</div>
+                <div class="health-kpi-sub">{"Both Core &amp; Probing Active" if active_mode == "both" else ("Intermediate-Layer Probing Active" if active_mode == "intermediate" else "Universal Core Extractor Active")}</div>
             </div>
             <div class="health-kpi-card">
                 <div class="health-kpi-label">SESSION AUDITS</div>
@@ -367,15 +374,15 @@ def render_system_health_view(
                 <div class="health-kv-list compact">
                     <div class="health-kv-row">
                         <span class="health-kv-key">Primary Probe</span>
-                        <span class="health-kv-val">{"XGBoost (Tuned, 40 Debiased Features)" if use_intermediate_probing else "XGBoost (100 Trees, max_depth=4)"}</span>
+                        <span class="health-kv-val">{"XGBoost (19F Core + 40F Probing)" if active_mode == "both" else ("XGBoost (Tuned, 40 Debiased Features)" if active_mode == "intermediate" else "XGBoost (100 Trees, max_depth=4)")}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Secondary Probe</span>
-                        <span class="health-kv-val">{"Logistic Regression (INLP + Logit-Lens)" if use_intermediate_probing else "Logistic Regression (L2 / C=1.0)"}</span>
+                        <span class="health-kv-val">{"Logistic Regression (19F + 40F Dual)" if active_mode == "both" else ("Logistic Regression (INLP + Logit-Lens)" if active_mode == "intermediate" else "Logistic Regression (L2 / C=1.0)")}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Feature Pipeline</span>
-                        <span class="health-kv-val text-cyan">{"40 Signals (19 Core + 21 Debiased)" if use_intermediate_probing else "19 Canonical Internal Signals"}</span>
+                        <span class="health-kv-val text-cyan">{"Dual Pipeline (19F Core + 40F Debiased)" if active_mode == "both" else ("40 Signals (19 Core + 21 Debiased)" if active_mode == "intermediate" else "19 Canonical Internal Signals")}</span>
                     </div>
                     <div class="health-kv-row">
                         <span class="health-kv-key">Empirical ROC-AUC</span>
@@ -625,8 +632,8 @@ def render_system_health_view(
             except Exception:
                 t1_pass = False
 
-            # Test 2: Active feature vector probe inference ping (19F Standard or 40F Intermediate)
-            expected_dim = 40 if use_intermediate_probing else 19
+            # Test 2: Active feature vector probe inference ping (19F Standard, 40F Intermediate, or Both)
+            expected_dim = 40 if active_mode in ("intermediate", "both") else 19
             try:
                 dummy_features = np.random.randn(1, expected_dim).astype(np.float32)
                 t2_pass = bool(dummy_features.shape == (1, expected_dim) and np.isfinite(dummy_features).all())
@@ -668,7 +675,7 @@ def render_system_health_view(
 
     if isinstance(diag_res, dict) and diag_res:
         dev_lbl = diag_res.get("device_label", runtime_device_label)
-        diag_dim = int(diag_res.get("expected_dim", 40 if use_intermediate_probing else 19))
+        diag_dim = int(diag_res.get("expected_dim", 40 if active_mode in ("intermediate", "both") else 19))
         all_ok = diag_res.get("all_passed", True)
         title_color = "var(--emerald-text)" if all_ok else "var(--rose-text)"
         title_text = "ALL NEURAL SYSTEMS DIAGNOSED: OPERATIONAL & READY" if all_ok else "DIAGNOSTIC ANOMALY DETECTED IN SUBSYSTEMS"

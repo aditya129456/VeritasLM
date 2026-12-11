@@ -46,12 +46,19 @@ def render_benchmark_mode(
     threshold_low: int = 35,
     threshold_high: int = 65,
     use_intermediate_probing: Optional[bool] = None,
+    detector_mode: Optional[str] = None,
 ):
     """
     Render Benchmark Mode: Multi-Model Comparison Studio and Unified Observability Dashboard.
     """
+    active_mode = str(
+        detector_mode
+        or st.session_state.get("detector_model_type", "intermediate" if use_intermediate_probing else "standard")
+    ).lower()
+    if active_mode not in ("standard", "intermediate", "both"):
+        active_mode = "standard"
     if use_intermediate_probing is None:
-        use_intermediate_probing = (st.session_state.get("detector_model_type", "standard") == "intermediate")
+        use_intermediate_probing = (active_mode in ("intermediate", "both"))
     # --------------------------------------------------------------------------
     # 1. Header & Live Telemetry Strip
     # --------------------------------------------------------------------------
@@ -109,7 +116,7 @@ def render_benchmark_mode(
                         MODEL POOL: {total_models_available} ENGINES
                     </span>
                     <span class="config-chip" title="Feature extraction taxonomy dimension">
-                        {"DETECTOR: INTERMEDIATE PROBING (40F)" if use_intermediate_probing else "TAXONOMY: 19-FEATURE CORE"}
+                        {"DETECTOR: DUAL (19F CORE + 40F PROBING)" if active_mode == "both" else ("DETECTOR: INTERMEDIATE PROBING (40F)" if active_mode == "intermediate" else "TAXONOMY: 19-FEATURE CORE")}
                     </span>
                     <span class="config-chip" title="Active decision thresholds">
                         RISK THRESHOLDS: &lt;{threshold_low}% / &ge;{threshold_high}%
@@ -390,6 +397,7 @@ def render_benchmark_mode(
                             model_id=m_id,
                             target_device=selected_device,
                             use_intermediate_probing=use_intermediate_probing,
+                            detector_type=active_mode,
                         )
 
                         # 2. Run complete 15-stage live inference
@@ -411,6 +419,11 @@ def render_benchmark_mode(
                             temperature=float(st.session_state.get("bm_pref_temperature", 0.0)),
                             use_intermediate_probing=use_intermediate_probing,
                             probe_bundle=cached.get("probe_bundle"),
+                            detector_mode=active_mode,
+                            standard_lr_pipeline=cached.get("standard_lr_pipeline"),
+                            standard_xgb_model=cached.get("standard_xgb_model"),
+                            intermediate_lr_pipeline=cached.get("intermediate_lr_pipeline"),
+                            intermediate_xgb_model=cached.get("intermediate_xgb_model"),
                         )
                         elapsed_s = time.perf_counter() - t_start
 
@@ -432,7 +445,7 @@ def render_benchmark_mode(
                     threshold_low=float(threshold_low),
                     threshold_high=float(threshold_high),
                     is_evidence_mode=is_evidence_mode,
-                    probing_mode="intermediate" if use_intermediate_probing else "standard",
+                    probing_mode=active_mode,
                 )
             except Exception:
                 logger.exception("Failed to record benchmark activity into session audit history")
@@ -447,7 +460,7 @@ def render_benchmark_mode(
     bm_results = st.session_state.get("bm_results")
 
     if not bm_results:
-        _render_bm_idle_view(use_intermediate_probing=use_intermediate_probing)
+        _render_bm_idle_view(use_intermediate_probing=use_intermediate_probing, detector_mode=active_mode)
     else:
         _render_bm_comparison_dashboard(
             bm_results=bm_results,
@@ -463,11 +476,17 @@ def render_benchmark_mode(
 # Helper: Idle State View
 # ==============================================================================
 
-def _render_bm_idle_view(use_intermediate_probing: bool = False):
+def _render_bm_idle_view(use_intermediate_probing: bool = False, detector_mode: Optional[str] = None):
     """
     Render clean system readiness overview when no benchmark has been executed yet.
     """
-    mode_tag = "40-FEATURE INTERMEDIATE PROBING" if use_intermediate_probing else "19-FEATURE UNIVERSAL CORE"
+    resolved_mode = str(detector_mode or ("intermediate" if use_intermediate_probing else "standard")).lower()
+    if resolved_mode == "both":
+        mode_tag = "DUAL (19F UNIVERSAL CORE + 40F INTERMEDIATE PROBING)"
+    elif resolved_mode == "intermediate":
+        mode_tag = "40-FEATURE INTERMEDIATE PROBING"
+    else:
+        mode_tag = "19-FEATURE UNIVERSAL CORE"
     st.markdown("<hr style='margin: 24px 0 18px 0;'>", unsafe_allow_html=True)
     st.markdown('<div class="section-kicker">BENCHMARK MODE · SYSTEM READY</div>', unsafe_allow_html=True)
     st.markdown('<div class="section-title">Multi-Model Hallucination Observability</div>', unsafe_allow_html=True)
@@ -637,6 +656,16 @@ def _render_bm_comparison_dashboard(
     cols = st.columns(min(n_models, 3), gap="medium")
 
     for idx, row in enumerate(summary_rows[:3]):
+        raw_r = row["raw_res"]
+        dual_r = raw_r.get("dual_detector_results") or {}
+        dual_sub = ""
+        if raw_r.get("probing_mode") == "both" and dual_r:
+            s_p = float(dual_r.get("standard", {}).get("combined_probability", 0.0)) * 100.0
+            i_p = float(dual_r.get("intermediate", {}).get("combined_probability", 0.0)) * 100.0
+            dual_sub = (
+                f'<div style="font-family: var(--font-mono); font-size: 10.5px; color: var(--cyan-text); margin-top: 3px;">'
+                f'19F Core: {s_p:.1f}% · 40F Probe: {i_p:.1f}%</div>'
+            )
         with cols[idx]:
             rank_label = f"#{idx + 1} MOST FAITHFUL" if idx == 0 else f"#{idx + 1} RANKED"
             rank_color = "var(--emerald-text)" if idx == 0 else ("var(--brand-primary)" if idx == 1 else "var(--text-secondary)")
@@ -659,6 +688,7 @@ def _render_bm_comparison_dashboard(
                             {row['conf_pct']:.1f}% CONF
                         </span>
                     </div>
+                    {dual_sub}
                     <div class="hud-desc" style="display: flex; justify-content: space-between; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); margin-top: 6px;">
                         <span>XGB: {row['xgb_pct']:.1f}% · LR: {row['lr_pct']:.1f}%</span>
                         <span>{row['latency_ms']/1000.0:.2f}s</span>
@@ -713,15 +743,39 @@ def _render_bm_comparison_dashboard(
     # --------------------------------------------------------------------------
     st.markdown('<div class="section-kicker">CROSS-MODEL COMPARATIVE METRICS</div>', unsafe_allow_html=True)
 
+    any_both_res = any(r.get("raw_res", {}).get("probing_mode") == "both" for r in summary_rows)
     comp_table = []
     for r in summary_rows:
         raw_r = r.get("raw_res", {})
-        p_mode = "Intermediate (40F)" if raw_r.get("probing_mode") == "intermediate" else "Universal Core (19F)"
-        comp_table.append({
+        raw_mode = str(raw_r.get("probing_mode", "standard")).lower()
+        if raw_mode == "both":
+            p_mode = "Dual (19F + 40F)"
+        elif raw_mode == "intermediate":
+            p_mode = "Intermediate (40F)"
+        else:
+            p_mode = "Universal Core (19F)"
+
+        row_dict = {
             "Engine": r["model_name"],
             "Detector Mode": p_mode,
             "Risk Verdict": r["tier_str"],
             "Combined Risk (%)": f"{r['comb_pct']:.2f}%",
+        }
+        if any_both_res:
+            dual_r = raw_r.get("dual_detector_results") or {}
+            std_pct = (
+                f"{float(dual_r['standard'].get('combined_probability', 0.0)) * 100.0:.2f}%"
+                if "standard" in dual_r
+                else (f"{r['comb_pct']:.2f}%" if raw_mode == "standard" else "—")
+            )
+            int_pct = (
+                f"{float(dual_r['intermediate'].get('combined_probability', 0.0)) * 100.0:.2f}%"
+                if "intermediate" in dual_r
+                else (f"{r['comb_pct']:.2f}%" if raw_mode == "intermediate" else "—")
+            )
+            row_dict["19F Core (%)"] = std_pct
+            row_dict["40F Probing (%)"] = int_pct
+        row_dict.update({
             "Confidence (%)": f"{r['conf_pct']:.1f}%",
             "XGBoost Risk (%)": f"{r['xgb_pct']:.2f}%",
             "Logistic Reg (%)": f"{r['lr_pct']:.2f}%",
@@ -732,6 +786,7 @@ def _render_bm_comparison_dashboard(
             "Output Tokens": r["num_tokens"],
             "Latency (s)": f"{r['latency_ms']/1000.0:.2f}s",
         })
+        comp_table.append(row_dict)
 
     df_comp = pd.DataFrame(comp_table)
     st.dataframe(df_comp, width="stretch", hide_index=True)
@@ -775,7 +830,8 @@ def _render_bm_comparison_dashboard(
 
     for idx, r in enumerate(summary_rows):
         res = r["raw_res"]
-        is_inter_res = (res.get("probing_mode") == "intermediate")
+        raw_mode = str(res.get("probing_mode", "standard")).lower()
+        is_inter_res = raw_mode in ("intermediate", "both")
         inter_feats_res = res.get("intermediate_features") or {}
         feat_count = len(UNIVERSAL_CORE_FEATURES) + len(inter_feats_res) if is_inter_res else len(UNIVERSAL_CORE_FEATURES)
         with model_tabs[idx]:
@@ -838,7 +894,19 @@ def _render_bm_comparison_dashboard(
 
             # Sub-Tab 2: Feature Attributions
             with sub_tabs[1]:
-                feature_contribs = res.get("feature_contributions", [])
+                dual_shap = res.get("dual_detector_results") or {}
+                if raw_mode == "both" and dual_shap:
+                    bm_shap_choice = st.radio(
+                        "Detector Branch",
+                        options=["Intermediate Probing (40F)", "Universal Core (19F)"],
+                        horizontal=True,
+                        key=f"bm_shap_branch_{idx}",
+                    )
+                    feature_contribs = dual_shap.get(
+                        "intermediate" if "40F" in bm_shap_choice else "standard", {}
+                    ).get("feature_contributions", res.get("feature_contributions", []))
+                else:
+                    feature_contribs = res.get("feature_contributions", [])
                 if feature_contribs:
                     st.markdown("<p style='font-size: 12.5px; color: var(--text-secondary);'>Top local Tree SHAP log-odds drivers of risk for this model:</p>", unsafe_allow_html=True)
                     max_mag = max([c["magnitude"] for c in feature_contribs]) if feature_contribs else 1.0
@@ -947,10 +1015,11 @@ def _render_bm_comparison_dashboard(
 
     with exp_col1:
         # Full JSON telemetry export
+        any_both = any(r.get("probing_mode") == "both" for r in valid_results.values())
         any_inter = any(r.get("probing_mode") == "intermediate" for r in valid_results.values())
         export_payload = {
             "benchmark_timestamp": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "detector_mode": "intermediate" if any_inter else "standard",
+            "detector_mode": "both" if any_both else ("intermediate" if any_inter else "standard"),
             "prompt": prompt_ran,
             "context": context_ran,
             "models_evaluated": list(valid_results.keys()),

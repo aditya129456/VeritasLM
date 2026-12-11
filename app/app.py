@@ -101,7 +101,7 @@ active_model_id = MODEL_OPTIONS.get(selected_model_name, "Qwen/Qwen3.5-0.8B")
 threshold_low = st.session_state["threshold_low"]
 threshold_high = st.session_state["threshold_high"]
 detector_model_type = st.session_state.get("detector_model_type", DEFAULT_DETECTOR_MODEL_TYPE)
-use_intermediate_probing = (detector_model_type == "intermediate")
+use_intermediate_probing = (detector_model_type in ("intermediate", "both"))
 active_specs = get_model_specs(selected_model_name, detector_type=detector_model_type)
 
 # ==============================================================================
@@ -139,6 +139,7 @@ if active_nav == "Detector":
             cpu_display=cpu_display,
         ),
         use_intermediate_probing=use_intermediate_probing,
+        detector_mode=detector_model_type,
     )
 
     analyze_clicked, prompt_text, context_text, is_evidence_mode = render_input_controls()
@@ -157,6 +158,7 @@ if active_nav == "Detector":
                         model_id=active_model_id,
                         target_device=selected_device,
                         use_intermediate_probing=use_intermediate_probing,
+                        detector_type=detector_model_type,
                     )
                     result = run_live_inference(
                         prompt=clean_p,
@@ -175,6 +177,11 @@ if active_nav == "Detector":
                         temperature=float(st.session_state.get("pref_temperature", 0.0)),
                         use_intermediate_probing=use_intermediate_probing,
                         probe_bundle=cached_models.get("probe_bundle"),
+                        detector_mode=detector_model_type,
+                        standard_lr_pipeline=cached_models.get("standard_lr_pipeline"),
+                        standard_xgb_model=cached_models.get("standard_xgb_model"),
+                        intermediate_lr_pipeline=cached_models.get("intermediate_lr_pipeline"),
+                        intermediate_xgb_model=cached_models.get("intermediate_xgb_model"),
                     )
                     st.session_state["inference_result"] = result
 
@@ -203,6 +210,7 @@ if active_nav == "Detector":
         threshold_high=threshold_high,
         is_evidence_mode=is_evidence_mode,
         use_intermediate_probing=use_intermediate_probing,
+        detector_mode=detector_model_type,
     )
 
 # ------------------------------------------------------------------------------
@@ -218,6 +226,7 @@ elif active_nav == "Benchmark Mode":
         threshold_low=threshold_low,
         threshold_high=threshold_high,
         use_intermediate_probing=use_intermediate_probing,
+        detector_mode=detector_model_type,
     )
 
 # ------------------------------------------------------------------------------
@@ -236,6 +245,7 @@ elif active_nav == "System Health":
         cpu_name=cpu_name,
         cpu_display=cpu_display,
         use_intermediate_probing=use_intermediate_probing,
+        detector_mode=detector_model_type,
     )
 
 # ------------------------------------------------------------------------------

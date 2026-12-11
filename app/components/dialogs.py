@@ -59,7 +59,7 @@ def configure_infrastructure_dialog(cuda_available: bool, gpu_display: str, cpu_
             index=det_idx,
             format_func=lambda s: get_detector_mode_specs(s)["label"] + f" ({get_detector_mode_specs(s)['short_tag']})",
             horizontal=True,
-            help="Switch between the 19-feature Universal Core and 40-feature Debiased Intermediate Probing classifiers.",
+            help="Switch between Universal Core (19F), Intermediate Probing (40F), or run Both side-by-side in one pass.",
             key="dialog_detector_select",
         )
 
@@ -218,6 +218,8 @@ def configure_infrastructure_dialog(cuda_available: bool, gpu_display: str, cpu_
                 <div style="margin-top: 10px;"><strong>Intermediate Probing Extensions (+21 Features = 40 Total):</strong></div>
                 <div>• <strong style="color: var(--text-primary);">16 Relative Logit-Lens Signals:</strong> KL/JS divergence to final distribution and layer-to-final log-prob/prob gains across 4 transformer depths.</div>
                 <div>• <strong style="color: var(--text-primary);">5 INLP-Debiased Layer Probes:</strong> <code>resp_mean</code> linear probe logits across 3 diverse layers, orthogonally debiased against punctuation/length/template shortcuts.</div>
+                <div style="margin-top: 10px;"><strong>Dual Side-by-Side Mode (Both 19F + 40F):</strong></div>
+                <div>• <strong style="color: var(--text-primary);">Shared Forward &amp; Consistency Pass:</strong> Generates once, then scores both the 19F Universal Core and 40F Intermediate Probing detectors simultaneously for direct comparison.</div>
                 <div style="margin-top: 12px; font-family: var(--font-mono); font-size: 11px; color: var(--text-muted); background: var(--badge-zinc-bg); padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border-subtle);">
                     ANTI-CONFOUNDER SHIELD:<br>
                     <code>num_tokens</code> strictly isolated; <code>resp_last</code> &amp; surface punctuation directions projected out via INLP.

@@ -5,6 +5,7 @@ Infrastructure, Model Specifications, and Hardware Detection Configuration.
 import os
 import platform
 import sys
+from typing import Optional
 import torch
 import streamlit as st
 
@@ -35,22 +36,53 @@ DETECTOR_MODEL_TYPES = [
         "meta": "40 features · Debiased Probes + Logit-Lens",
         "help": "Intermediate-layer probing detector fusing the 19 Universal Core signals with 21 surface-debiased hidden-state probe and relative logit-lens features.",
     },
+    {
+        "slug": "both",
+        "label": "Both (19F + 40F)",
+        "short_label": "DUAL (19F + 40F)",
+        "icon": ":material/compare:",
+        "meta": "Dual pass · 19F Core + 40F Probing side-by-side",
+        "help": "Run both the Universal Core (19F) and Intermediate Probing (40F) detectors together in a single shared generation pass.",
+    },
 ]
 
 DEFAULT_DETECTOR_MODEL_TYPE = "standard"
 
 
+def normalize_detector_mode(
+    detector_type: Optional[str] = None,
+    use_intermediate_probing: Optional[bool] = None,
+) -> str:
+    """Resolve canonical detector mode slug ('standard', 'intermediate', or 'both')."""
+    if detector_type is not None:
+        slug = str(detector_type).strip().lower()
+        if slug in ("standard", "intermediate", "both"):
+            return slug
+    if use_intermediate_probing:
+        return "intermediate"
+    return "standard"
+
+
 def get_detector_mode_specs(detector_type: str) -> dict:
-    """Return display metadata for the active detector model type ('standard' or 'intermediate')."""
+    """Return display metadata for the active detector model type ('standard', 'intermediate', or 'both')."""
+    slug = normalize_detector_mode(detector_type)
     for item in DETECTOR_MODEL_TYPES:
-        if item["slug"] == detector_type:
+        if item["slug"] == slug:
             return item
     return DETECTOR_MODEL_TYPES[0]
 
 
 def format_detector_mode_label(probing_mode: str = "standard") -> dict:
-    """Return canonical badge & display labels for a record's probing_mode ('standard' or 'intermediate')."""
-    mode = "intermediate" if str(probing_mode).lower() == "intermediate" else "standard"
+    """Return canonical badge & display labels for a record's probing_mode ('standard', 'intermediate', or 'both')."""
+    mode = normalize_detector_mode(probing_mode)
+    if mode == "both":
+        return {
+            "slug": "both",
+            "label": "Dual Detectors (19F + 40F)",
+            "short_tag": "19F + 40F DUAL",
+            "badge_class": "live-badge-primary",
+            "feature_count": 40,
+        }
     if mode == "intermediate":
         return {
             "slug": "intermediate",
@@ -71,9 +103,22 @@ def format_detector_mode_label(probing_mode: str = "standard") -> dict:
 def get_model_specs(model_name: str, detector_type: str = "standard"):
     """
     Retrieve architecture and empirical holdout benchmark metrics for a model
-    and detector type ('standard' or 'intermediate').
+    and detector type ('standard', 'intermediate', or 'both').
     """
-    is_inter = (str(detector_type).lower() == "intermediate")
+    mode = normalize_detector_mode(detector_type)
+    if mode == "both":
+        std_specs = get_model_specs(model_name, detector_type="standard")
+        int_specs = get_model_specs(model_name, detector_type="intermediate")
+        return {
+            "p_count": std_specs["p_count"],
+            "roc_val": f"40F: {int_specs['roc_val']} | 19F: {std_specs['roc_val']}",
+            "pr_val": f"40F: {int_specs['pr_val']} | 19F: {std_specs['pr_val']}",
+            "acc_val": f"40F: {int_specs['acc_val']} | 19F: {std_specs['acc_val']}",
+            "ece_val": f"40F: {int_specs['ece_val']} | 19F: {std_specs['ece_val']}",
+            "arch": std_specs["arch"],
+            "ctx_len": std_specs["ctx_len"],
+        }
+    is_inter = (mode == "intermediate")
     if "Llama" in model_name:
         metrics = (
             {
@@ -197,12 +242,13 @@ def get_cached_models(
     model_id: str = "Qwen/Qwen3.5-0.8B",
     target_device: str = "cuda:0",
     use_intermediate_probing: bool = False,
+    detector_type: Optional[str] = None,
 ):
     """
     Load and persist models in Streamlit's resource cache across sessions and reruns.
     Ensures device placement matches target_device even if cached object was relocated.
-    Supports Qwen3.5-0.8B, Llama 3.2 1B Instruct, and Gemma 3 1B IT in both
-    Standard (Universal Core) and Intermediate-Layer Probing modes.
+    Supports Qwen3.5-0.8B, Llama 3.2 1B Instruct, and Gemma 3 1B IT in Standard
+    (Universal Core), Intermediate-Layer Probing, and Dual ('both') modes.
     """
     effective_device = target_device if (torch.cuda.is_available() and "cuda" in target_device) else "cpu"
     models = _load_cached_models_resource(model_id=model_id, target_device=effective_device)
@@ -236,17 +282,28 @@ def get_cached_models(
             pass
 
     resolved = dict(models)
-    if use_intermediate_probing:
+    resolved_mode = normalize_detector_mode(
+        detector_type=detector_type,
+        use_intermediate_probing=use_intermediate_probing,
+    )
+    resolved["standard_lr_pipeline"] = models.get("lr_pipeline")
+    resolved["standard_xgb_model"] = models.get("xgb_model")
+
+    if resolved_mode in ("intermediate", "both"):
         if not has_intermediate_models(model_id):
             raise FileNotFoundError(
                 f"Intermediate-layer probing artifacts not found for '{model_id}'."
             )
         inter_lr, inter_xgb, inter_bundle = get_intermediate_classifiers(model_id=model_id)
+        resolved["intermediate_lr_pipeline"] = inter_lr
+        resolved["intermediate_xgb_model"] = inter_xgb
         resolved["lr_pipeline"] = inter_lr
         resolved["xgb_model"] = inter_xgb
         resolved["probe_bundle"] = inter_bundle
-        resolved["probing_mode"] = "intermediate"
+        resolved["probing_mode"] = resolved_mode
     else:
+        resolved["intermediate_lr_pipeline"] = None
+        resolved["intermediate_xgb_model"] = None
         resolved["probe_bundle"] = None
         resolved["probing_mode"] = "standard"
 

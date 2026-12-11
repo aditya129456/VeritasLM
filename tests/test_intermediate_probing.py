@@ -344,6 +344,73 @@ def test_run_live_inference_with_intermediate_probing_mocked():
     assert pytest.approx(res["predicted_risk_lr"], 1e-4) == 0.7
 
 
+def test_run_live_inference_both_detectors_shared_pass():
+    from unittest.mock import MagicMock, patch
+    from app.inference import run_live_inference
+    from src.features.build_universal_features import UNIVERSAL_CORE_FEATURES
+    from src.signals.token_signals import SequenceSignals
+
+    internal = {f: 0.1 for f in UNIVERSAL_CORE_FEATURES[:11]}
+    sc = {f: 0.5 for f in UNIVERSAL_CORE_FEATURES[11:16]}
+    nli = {f: 0.2 for f in UNIVERSAL_CORE_FEATURES[16:19]}
+    inter_live = {f"inter_{i}": float(i) * 0.1 for i in range(21)}
+    probe_bundle = {"feature_columns": list(UNIVERSAL_CORE_FEATURES) + list(inter_live.keys())}
+
+    std_lr = MagicMock()
+    std_lr.predict_proba.return_value = np.array([[0.6, 0.4]])
+    std_xgb = MagicMock()
+    std_xgb.predict_proba.return_value = np.array([[0.5, 0.5]])
+
+    int_lr = MagicMock()
+    int_lr.predict_proba.return_value = np.array([[0.2, 0.8]])
+    int_xgb = MagicMock()
+    int_xgb.predict_proba.return_value = np.array([[0.1, 0.9]])
+
+    mock_signals = SequenceSignals(
+        num_tokens=4, mean_token_prob=0.8, min_token_prob=0.6,
+        mean_log_prob=-0.3, min_log_prob=-0.5, mean_entropy=0.4,
+        max_entropy=0.8, entropy_std=0.1, token_prob_std=0.05,
+        perplexity=1.35, tokens=[],
+    )
+
+    with patch("app.inference.generate_primary_response", return_value=("Paris.", "Prompt: France?")) as mock_gen, \
+         patch("app.inference.extract_internal_signals", return_value=(internal, mock_signals)), \
+         patch("app.inference.run_self_consistency_probe", return_value=(["Paris."] * 5, sc)) as mock_sc, \
+         patch("app.inference.run_nli_probe", return_value=nli) as mock_nli, \
+         patch("app.inference.extract_intermediate_live_features", return_value=inter_live) as mock_inter:
+        res = run_live_inference(
+            prompt="What is the capital of France?",
+            causal_model=MagicMock(),
+            tokenizer=MagicMock(),
+            embedding_model=MagicMock(),
+            nli_model=MagicMock(),
+            nli_label_indices={"contradiction": 0, "entailment": 1, "neutral": 2},
+            detector_mode="both",
+            standard_lr_pipeline=std_lr,
+            standard_xgb_model=std_xgb,
+            intermediate_lr_pipeline=int_lr,
+            intermediate_xgb_model=int_xgb,
+            probe_bundle=probe_bundle,
+        )
+
+    assert mock_gen.call_count == 1
+    assert mock_sc.call_count == 1
+    assert mock_nli.call_count == 1
+    assert mock_inter.call_count == 1
+    assert res["probing_mode"] == "both"
+    dual = res["dual_detector_results"]
+    assert dual is not None
+    assert pytest.approx(dual["standard"]["xgb_probability"], 1e-4) == 0.5
+    assert pytest.approx(dual["standard"]["lr_probability"], 1e-4) == 0.4
+    assert pytest.approx(dual["standard"]["combined_probability"], 1e-4) == 0.45
+    assert pytest.approx(dual["intermediate"]["xgb_probability"], 1e-4) == 0.9
+    assert pytest.approx(dual["intermediate"]["lr_probability"], 1e-4) == 0.8
+    assert pytest.approx(dual["intermediate"]["combined_probability"], 1e-4) == 0.85
+    assert pytest.approx(res["predicted_risk_xgb"], 1e-4) == 0.7
+    assert pytest.approx(res["predicted_risk_lr"], 1e-4) == 0.6
+    assert pytest.approx(res["predicted_risk_combined"], 1e-4) == 0.65
+
+
 def test_get_cached_models_switches_detector_mode():
     from unittest.mock import MagicMock, patch
     from app.config import (
@@ -354,8 +421,9 @@ def test_get_cached_models_switches_detector_mode():
     )
 
     assert DEFAULT_DETECTOR_MODEL_TYPE == "standard"
-    assert [m["slug"] for m in DETECTOR_MODEL_TYPES] == ["standard", "intermediate"]
+    assert [m["slug"] for m in DETECTOR_MODEL_TYPES] == ["standard", "intermediate", "both"]
     assert get_detector_mode_specs("intermediate")["short_label"] == "40-FEATURE PROBING"
+    assert get_detector_mode_specs("both")["short_label"] == "DUAL (19F + 40F)"
 
     std_lr, std_xgb = MagicMock(name="std_lr"), MagicMock(name="std_xgb")
     int_lr, int_xgb = MagicMock(name="int_lr"), MagicMock(name="int_xgb")
@@ -376,6 +444,7 @@ def test_get_cached_models_switches_detector_mode():
          patch("app.config.get_intermediate_classifiers", return_value=(int_lr, int_xgb, bundle)):
         res_std = get_cached_models(model_id="Qwen/Qwen3.5-0.8B", target_device="cpu", use_intermediate_probing=False)
         res_int = get_cached_models(model_id="Qwen/Qwen3.5-0.8B", target_device="cpu", use_intermediate_probing=True)
+        res_both = get_cached_models(model_id="Qwen/Qwen3.5-0.8B", target_device="cpu", detector_type="both")
 
     assert res_std["lr_pipeline"] is std_lr
     assert res_std["xgb_model"] is std_xgb
@@ -386,6 +455,13 @@ def test_get_cached_models_switches_detector_mode():
     assert res_int["xgb_model"] is int_xgb
     assert res_int["probe_bundle"] is bundle
     assert res_int["probing_mode"] == "intermediate"
+
+    assert res_both["standard_lr_pipeline"] is std_lr
+    assert res_both["standard_xgb_model"] is std_xgb
+    assert res_both["intermediate_lr_pipeline"] is int_lr
+    assert res_both["intermediate_xgb_model"] is int_xgb
+    assert res_both["probe_bundle"] is bundle
+    assert res_both["probing_mode"] == "both"
 
 
 def test_sidebar_detector_model_toggle_in_app():
@@ -400,14 +476,16 @@ def test_sidebar_detector_model_toggle_in_app():
     assert "sidebar_nav_about" in sidebar_keys
     assert "sidebar_detector_standard" in sidebar_keys
     assert "sidebar_detector_intermediate" in sidebar_keys
+    assert "sidebar_detector_both" in sidebar_keys
     assert "sidebar_nav_profile" in sidebar_keys
 
     # Verify ordering: below option menu (about) and above accounts option (profile)
     idx_about = sidebar_keys.index("sidebar_nav_about")
     idx_std = sidebar_keys.index("sidebar_detector_standard")
     idx_int = sidebar_keys.index("sidebar_detector_intermediate")
+    idx_both = sidebar_keys.index("sidebar_detector_both")
     idx_profile = sidebar_keys.index("sidebar_nav_profile")
-    assert idx_about < idx_std < idx_int < idx_profile
+    assert idx_about < idx_std < idx_int < idx_both < idx_profile
 
     assert at.session_state["detector_model_type"] == "standard"
 
@@ -415,6 +493,11 @@ def test_sidebar_detector_model_toggle_in_app():
     at.sidebar.button(key="sidebar_detector_intermediate").click().run()
     assert not at.exception
     assert at.session_state["detector_model_type"] == "intermediate"
+
+    # Switch to Dual (Both 19F + 40F)
+    at.sidebar.button(key="sidebar_detector_both").click().run()
+    assert not at.exception
+    assert at.session_state["detector_model_type"] == "both"
 
     # Switch back to Universal Core (19)
     at.sidebar.button(key="sidebar_detector_standard").click().run()
@@ -441,19 +524,25 @@ def test_dual_detector_mode_session_history_and_specs(monkeypatch):
 
     std_meta = format_detector_mode_label("standard")
     int_meta = format_detector_mode_label("intermediate")
+    both_meta = format_detector_mode_label("both")
     assert std_meta["slug"] == "standard"
     assert std_meta["label"] == "Universal Core (19F)"
     assert std_meta["feature_count"] == 19
     assert int_meta["slug"] == "intermediate"
     assert int_meta["label"] == "Intermediate Probing (40F)"
     assert int_meta["feature_count"] == 40
+    assert both_meta["slug"] == "both"
+    assert both_meta["label"] == "Dual Detectors (19F + 40F)"
+    assert both_meta["feature_count"] == 40
 
     for model_name in ["Qwen 3.5 (0.8B)", "Llama 3.2 (1B Instruct)", "Gemma 3 (1B IT)"]:
         s_spec = get_model_specs(model_name, detector_type="standard")
         i_spec = get_model_specs(model_name, detector_type="intermediate")
+        b_spec = get_model_specs(model_name, detector_type="both")
         assert s_spec["roc_val"] != i_spec["roc_val"]
         assert s_spec["acc_val"] != i_spec["acc_val"]
-        assert s_spec["p_count"] == i_spec["p_count"]
+        assert s_spec["p_count"] == i_spec["p_count"] == b_spec["p_count"]
+        assert "40F:" in b_spec["roc_val"] and "19F:" in b_spec["roc_val"]
 
     init_session(force_new=True)
     rec_std = record_detector_activity(
@@ -515,18 +604,45 @@ def test_dual_detector_mode_session_history_and_specs(monkeypatch):
     assert rec_bm["detector_label"] == "Intermediate Probing (40F)"
     assert rec_bm["model_summaries"][0]["probing_mode"] == "intermediate"
 
+    rec_both = record_detector_activity(
+        prompt="Who walked on Mars?",
+        result={
+            "generated_response": "No human has walked on Mars.",
+            "predicted_risk_xgb": 0.25,
+            "predicted_risk_lr": 0.25,
+            "predicted_risk_combined": 0.25,
+            "probing_mode": "both",
+            "dual_detector_results": {
+                "standard": {"xgb_probability": 0.30, "lr_probability": 0.30, "combined_probability": 0.30},
+                "intermediate": {"xgb_probability": 0.20, "lr_probability": 0.20, "combined_probability": 0.20},
+            },
+            "feature_vector": [0.1] * 19,
+            "intermediate_features": {f"inter_{i}": 0.2 for i in range(21)},
+            "total_latency_ms": 650.0,
+            "internal_signals": {"num_tokens": 5, "perplexity": 1.2, "mean_entropy": 0.2},
+        },
+        model_name="Qwen 3.5 (0.8B)",
+    )
+    assert rec_both["probing_mode"] == "both"
+    assert rec_both["detector_label"] == "Dual Detectors (19F + 40F)"
+    assert rec_both["telemetry"]["feature_vector_len"] == 40
+
     analytics = get_session_analytics()
-    assert analytics["total_checks"] == 3
+    assert analytics["total_checks"] == 4
     assert analytics["standard_count"] == 1
     assert analytics["intermediate_count"] == 2
+    assert analytics["both_count"] == 1
 
     csv_text = export_history_to_csv()
     rows = list(csv.reader(io.StringIO(csv_text)))
     assert "Detector Mode" in rows[0]
+    assert "19F Core Risk Pct" in rows[0]
+    assert "40F Probing Risk Pct" in rows[0]
     mode_idx = rows[0].index("Detector Mode")
     exported_modes = [r[mode_idx] for r in rows[1:]]
     assert "Universal Core (19F)" in exported_modes
     assert "Intermediate Probing (40F)" in exported_modes
+    assert "Dual Detectors (19F + 40F)" in exported_modes
 
     # Verify Streamlit views render cleanly in both detector modes (including populated History cards)
     from pathlib import Path
@@ -544,6 +660,8 @@ def test_dual_detector_mode_session_history_and_specs(monkeypatch):
 
     mode_filter = [sb for sb in at.selectbox if sb.key == "hist_detector_filter"]
     assert len(mode_filter) == 1
+    mode_filter[0].set_value("Dual Detectors (19F + 40F)").run()
+    assert not at.exception
     mode_filter[0].set_value("Intermediate Probing (40F)").run()
     assert not at.exception
     mode_filter[0].set_value("Universal Core (19F)").run()
@@ -562,3 +680,92 @@ def test_dual_detector_mode_session_history_and_specs(monkeypatch):
     for slug in ["benchmark_mode", "history", "system_health", "detector"]:
         at.sidebar.button(key=f"sidebar_nav_{slug}").click().run()
         assert not at.exception
+
+    at.sidebar.button(key="sidebar_detector_both").click().run()
+    assert not at.exception
+    assert at.session_state["detector_model_type"] == "both"
+
+    for slug in ["benchmark_mode", "history", "system_health", "detector"]:
+        at.sidebar.button(key=f"sidebar_nav_{slug}").click().run()
+        assert not at.exception
+
+
+def test_dual_detector_populated_dashboard_and_benchmark_render():
+    from pathlib import Path
+    from streamlit.testing.v1 import AppTest
+    from src.features.build_universal_features import UNIVERSAL_CORE_FEATURES
+
+    dual_result = {
+        "prompt": "Who was the first person to walk on the Moon?",
+        "context": None,
+        "model_id": "Qwen/Qwen3.5-0.8B",
+        "generated_response": "Neil Armstrong.",
+        "internal_signals": {
+            "min_log_prob": -0.5, "mean_log_prob": -0.2, "mean_token_prob": 0.85,
+            "token_prob_std": 0.05, "mean_entropy": 0.3, "max_entropy": 0.6,
+            "entropy_std": 0.1, "log_perplexity": 0.2, "log_mean_token_rank": 0.1,
+            "log_max_token_rank": 0.2, "log_rank_std": 0.05,
+            "num_tokens": 3, "perplexity": 1.22, "tokens": [],
+        },
+        "token_details": [],
+        "feature_contributions": [
+            {"feature": "mean_entropy", "display_name": "Mean Entropy", "value": 0.3, "contribution": -0.2, "direction": "decreases risk", "magnitude": 0.2, "base_value": 0.0}
+        ],
+        "shap_base_value": 0.0,
+        "evidence_analysis": {"has_reference_context": False},
+        "consistency_responses": ["Neil Armstrong."] * 5,
+        "self_consistency_features": {
+            "exact_match_agreement": 1.0, "mean_pairwise_similarity": 1.0,
+            "min_pairwise_similarity": 1.0, "max_pairwise_similarity": 1.0,
+            "pairwise_similarity_std": 0.0,
+        },
+        "nli_features": {"mean_pairwise_entailment": 0.9, "mean_pairwise_contradiction": 0.01, "nli_disagreement": 0.05},
+        "nli_scores": {"mean_pairwise_entailment": 0.9, "mean_pairwise_contradiction": 0.01, "nli_disagreement": 0.05},
+        "feature_vector": {f: 0.1 for f in UNIVERSAL_CORE_FEATURES},
+        "probing_mode": "both",
+        "intermediate_features": {f"inter_{i}": 0.2 for i in range(21)},
+        "dual_detector_results": {
+            "standard": {
+                "slug": "standard", "label": "Universal Core (19F)", "feature_count": 19,
+                "xgb_probability": 0.20, "lr_probability": 0.24, "combined_probability": 0.22,
+                "risk_level": "Low Risk",
+                "feature_contributions": [
+                    {"feature": "mean_entropy", "display_name": "Mean Entropy", "value": 0.3, "contribution": -0.1, "direction": "decreases risk", "magnitude": 0.1, "base_value": 0.0}
+                ],
+                "shap_base_value": 0.0,
+            },
+            "intermediate": {
+                "slug": "intermediate", "label": "Intermediate Probing (40F)", "feature_count": 40,
+                "xgb_probability": 0.12, "lr_probability": 0.16, "combined_probability": 0.14,
+                "risk_level": "Low Risk",
+                "feature_contributions": [
+                    {"feature": "inter_0", "display_name": "Inter 0", "value": 0.2, "contribution": -0.2, "direction": "decreases risk", "magnitude": 0.2, "base_value": 0.0}
+                ],
+                "shap_base_value": 0.0,
+            },
+        },
+        "predicted_risk_xgb": 0.16,
+        "predicted_risk_lr": 0.20,
+        "predicted_risk_combined": 0.18,
+        "xgb_hallucination_probability": 0.16,
+        "lr_hallucination_probability": 0.20,
+        "combined_hallucination_probability": 0.18,
+        "risk_level": "Low Risk",
+        "stage_latencies_ms": {"1. model loading": 5.0, "2. response generation": 100.0},
+        "total_latency_ms": 105.0,
+    }
+
+    app_path = str(Path(__file__).resolve().parents[1] / "app" / "app.py")
+    at = AppTest.from_file(app_path, default_timeout=20)
+    at.run()
+    assert not at.exception
+
+    at.session_state["detector_model_type"] = "both"
+    at.session_state["inference_result"] = dual_result
+    at.session_state["bm_results"] = {"Qwen 3.5 (0.8B)": dual_result}
+    at.session_state["bm_prompt_ran"] = dual_result["prompt"]
+    at.run()
+    assert not at.exception
+
+    at.sidebar.button(key="sidebar_nav_benchmark_mode").click().run()
+    assert not at.exception

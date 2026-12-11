@@ -66,7 +66,7 @@ def render_history_view():
             <div class="history-kpi-card">
                 <div class="history-kpi-label">TOTAL AUDITS</div>
                 <div class="history-kpi-value">{analytics['total_checks']}</div>
-                <div class="history-kpi-sub">19F Core: {analytics.get('standard_count', 0)} · 40F Probing: {analytics.get('intermediate_count', 0)}</div>
+                <div class="history-kpi-sub">19F: {analytics.get('standard_count', 0)} · 40F: {analytics.get('intermediate_count', 0)} · Dual: {analytics.get('both_count', 0)}</div>
             </div>
             <div class="history-kpi-card">
                 <div class="history-kpi-label">FAITHFUL VERDICTS</div>
@@ -111,7 +111,7 @@ def render_history_view():
     with col_detector:
         detector_filter = st.selectbox(
             "Filter Detector",
-            options=["All Detectors", "Universal Core (19F)", "Intermediate Probing (40F)"],
+            options=["All Detectors", "Universal Core (19F)", "Intermediate Probing (40F)", "Dual Detectors (19F + 40F)"],
             label_visibility="collapsed",
             key="hist_detector_filter",
         )
@@ -207,7 +207,12 @@ def render_history_view():
 
     # Detector mode filter
     if detector_filter != "All Detectors":
-        want_mode = "intermediate" if "Intermediate" in detector_filter else "standard"
+        if "Dual" in detector_filter:
+            want_mode = "both"
+        elif "Intermediate" in detector_filter:
+            want_mode = "intermediate"
+        else:
+            want_mode = "standard"
         filtered_records = [
             r for r in filtered_records
             if format_detector_mode_label(r.get("probing_mode", "standard"))["slug"] == want_mode
@@ -449,12 +454,22 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
                         st.caption("No response text recorded.")
                 with col_m_diag:
                     m_det_meta = format_detector_mode_label(m_info.get("probing_mode", bm_det_meta["slug"]))
+                    m_dual = m_info.get("dual_detector_summary") or {}
+                    dual_lines = ""
+                    if m_det_meta["slug"] == "both" and m_dual:
+                        s_pct = m_dual.get("standard", {}).get("combined_risk_pct")
+                        i_pct = m_dual.get("intermediate", {}).get("combined_risk_pct")
+                        if s_pct is not None and i_pct is not None:
+                            dual_lines = (
+                                f"\n                        - **19F Core Risk:** `{s_pct:.1f}%`"
+                                f"\n                        - **40F Probing Risk:** `{i_pct:.1f}%`"
+                            )
                     st.markdown(f"**Neural Observability Metrics:**")
                     st.markdown(
                         f"""
                         - **Detector Mode:** `{m_det_meta['label']}`
                         - **Decision Verdict:** `{m_info.get('tier')}`
-                        - **Combined Risk:** `{m_info.get('combined_risk_pct'):.1f}%`
+                        - **Combined Risk:** `{m_info.get('combined_risk_pct'):.1f}%`{dual_lines}
                         - **XGBoost Risk:** `{m_info.get('xgb_risk_pct'):.1f}%`
                         - **Logistic Reg Risk:** `{m_info.get('lr_risk_pct'):.1f}%`
                         - **Confidence Score:** `{m_info.get('confidence_pct'):.1f}%`
@@ -513,8 +528,8 @@ def _render_full_benchmark_card(rec: Dict[str, Any], idx: int, key_prefix: str =
                             st.session_state["selected_model_name"] = opt_name
                             break
             target_id = MODEL_OPTIONS.get(st.session_state.get("selected_model_name", "Qwen 3.5 (0.8B)"), "Qwen/Qwen3.5-0.8B")
-            if bm_det_meta["slug"] == "intermediate" and has_intermediate_models(target_id):
-                st.session_state["detector_model_type"] = "intermediate"
+            if bm_det_meta["slug"] in ("intermediate", "both") and has_intermediate_models(target_id):
+                st.session_state["detector_model_type"] = bm_det_meta["slug"]
             else:
                 st.session_state["detector_model_type"] = "standard"
             st.session_state["active_nav"] = "Detector"
@@ -643,11 +658,22 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
         else:
             st.caption("No response string recorded.")
 
+        dual_sum = rec.get("dual_detector_summary") or result_data.get("dual_detector_summary") or {}
+        det_dual_lines = ""
+        if det_meta["slug"] == "both" and dual_sum:
+            s_d = dual_sum.get("standard", {})
+            i_d = dual_sum.get("intermediate", {})
+            if s_d and i_d:
+                det_dual_lines = (
+                    f"\n            - **Universal Core (19F):** `{s_d.get('combined_risk_pct', 0.0)}%` ({s_d.get('tier', '')})"
+                    f"\n            - **Intermediate Probing (40F):** `{i_d.get('combined_risk_pct', 0.0)}%` ({i_d.get('tier', '')})"
+                )
+
         st.markdown("**Neural Signal Diagnostics:**")
         st.markdown(
             f"""
             - **Detector Mode:** `{det_meta['label']}`
-            - **Combined Risk:** `{combined_risk_pct}%`
+            - **Combined Risk:** `{combined_risk_pct}%`{det_dual_lines}
             - **XGBoost Risk:** `{xgb_risk_pct}%`
             - **Logistic Regression Risk:** `{lr_risk_pct}%`
             - **Confidence Score:** `{conf_score}%`
@@ -682,8 +708,8 @@ def _render_full_detection_card(rec: Dict[str, Any], idx: int, key_prefix: str =
             if target_model:
                 st.session_state["selected_model_name"] = target_model
             target_id = MODEL_OPTIONS.get(st.session_state.get("selected_model_name", "Qwen 3.5 (0.8B)"), "Qwen/Qwen3.5-0.8B")
-            if det_meta["slug"] == "intermediate" and has_intermediate_models(target_id):
-                st.session_state["detector_model_type"] = "intermediate"
+            if det_meta["slug"] in ("intermediate", "both") and has_intermediate_models(target_id):
+                st.session_state["detector_model_type"] = det_meta["slug"]
             else:
                 st.session_state["detector_model_type"] = "standard"
             st.session_state["active_nav"] = "Detector"

@@ -53,7 +53,8 @@ def render_about_view():
                 expensive multi-agent consensus debates, recursive self-prompting loops, or high-latency search retrievals.
                 <strong>VeritasLM</strong> introduces the <strong>Universal Core Detector</strong>: an ultra-lightweight,
                 interpretable supervised classifier that evaluates hallucination risk in real-time from the model's own
-                internal token logits, Shannon entropy, token rank dispersion, and cross-encoder consensus.
+                internal token logits, Shannon entropy, token rank dispersion, and cross-encoder consensus—alongside
+                <strong>Intermediate-Layer Probing (40F)</strong> and a <strong>Dual Mode (19F + 40F)</strong> that runs both detectors together in a single shared pass.
             </p>
             <div class="about-metric-summary-grid">
                 <div class="about-metric-summary-card">

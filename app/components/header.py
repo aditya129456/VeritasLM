@@ -18,6 +18,7 @@ def render_header(
     threshold_high: int = 65,
     configure_dialog_fn: Optional[Callable[[], None]] = None,
     use_intermediate_probing: bool = False,
+    detector_mode: Optional[str] = None,
 ):
     """
     Render Linear-style platform header, telemetry status bar, and hardware alerts.
@@ -55,16 +56,16 @@ def render_header(
         unsafe_allow_html=True,
     )
 
-    taxonomy_chip = (
-        "DETECTOR: INTERMEDIATE PROBING (40F)"
-        if use_intermediate_probing
-        else "TAXONOMY: 19-FEATURE CORE"
-    )
-    detector_badge = (
-        "INTERMEDIATE PROBE"
-        if use_intermediate_probing
-        else "UNIVERSAL CORE"
-    )
+    resolved_mode = str(detector_mode or ("intermediate" if use_intermediate_probing else "standard")).lower()
+    if resolved_mode == "both":
+        taxonomy_chip = "DETECTOR: DUAL (19F CORE + 40F PROBING)"
+        detector_badge = "DUAL (19F + 40F)"
+    elif resolved_mode == "intermediate":
+        taxonomy_chip = "DETECTOR: INTERMEDIATE PROBING (40F)"
+        detector_badge = "INTERMEDIATE PROBE"
+    else:
+        taxonomy_chip = "TAXONOMY: 19-FEATURE CORE"
+        detector_badge = "UNIVERSAL CORE"
 
     # Simplified Engine & Runtime Section: Live Status Chips (Row 1) & Config Details (Row 2)
     st_col1, st_col2 = st.columns([4.4, 0.95], gap="small", vertical_alignment="center")

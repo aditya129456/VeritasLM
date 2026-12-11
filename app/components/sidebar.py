@@ -127,7 +127,7 @@ def render_sidebar():
         for mode_item in DETECTOR_MODEL_TYPES:
             mode_slug = mode_item["slug"]
             is_mode_active = (active_detector_type == mode_slug)
-            is_disabled = (mode_slug == "intermediate" and not intermediate_ready)
+            is_disabled = (mode_slug in ("intermediate", "both") and not intermediate_ready)
             if st.button(
                 mode_item["label"],
                 key=f"sidebar_detector_{mode_slug}",

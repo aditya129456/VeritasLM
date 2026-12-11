@@ -1105,29 +1105,22 @@ def predict_hallucination_risk(
     # Create single-row DataFrame with exact canonical feature order
     X = pd.DataFrame([[feature_vector[f] for f in UNIVERSAL_CORE_FEATURES]], columns=UNIVERSAL_CORE_FEATURES)
 
-    # Compute LR probability
-    if hasattr(lr_pipeline, "predict_proba"):
-        lr_prob = float(lr_pipeline.predict_proba(X)[0, 1])
-    elif hasattr(lr_pipeline, "predict"):
-        lr_prob = float(lr_pipeline.predict(X)[0])
-    else:
-        raise AttributeError(f"Classifier {type(lr_pipeline)} has neither 'predict_proba' nor 'predict'.")
-
-    # Compute XGB probability
-    if hasattr(xgb_model, "predict_proba"):
-        xgb_prob = float(xgb_model.predict_proba(X)[0, 1])
-    elif hasattr(xgb_model, "predict"):
-        xgb_prob = float(xgb_model.predict(X)[0])
-    else:
-        raise AttributeError(f"Classifier {type(xgb_model)} has neither 'predict_proba' nor 'predict'.")
-
-    # Clamp to [0, 1] range defensively
-    lr_prob = max(0.0, min(1.0, lr_prob))
-    xgb_prob = max(0.0, min(1.0, xgb_prob))
-
+    lr_prob = _predict_single_probability(lr_pipeline, X)
+    xgb_prob = _predict_single_probability(xgb_model, X)
     risk_level = format_risk_level(xgb_prob)
 
     return xgb_prob, lr_prob, risk_level
+
+
+def _predict_single_probability(classifier: Any, X: pd.DataFrame) -> float:
+    """Compute bounded [0.0, 1.0] positive-class probability from a fitted classifier."""
+    if hasattr(classifier, "predict_proba"):
+        prob = float(classifier.predict_proba(X)[0, 1])
+    elif hasattr(classifier, "predict"):
+        prob = float(classifier.predict(X)[0])
+    else:
+        raise AttributeError(f"Classifier {type(classifier)} has neither 'predict_proba' nor 'predict'.")
+    return max(0.0, min(1.0, prob))
 
 
 # ==============================================================================
@@ -1151,29 +1144,35 @@ def run_live_inference(
     temperature: float = 0.0,
     use_intermediate_probing: bool = False,
     probe_bundle: Optional[Dict[str, Any]] = None,
+    detector_mode: Optional[str] = None,
+    standard_lr_pipeline: Optional[Any] = None,
+    standard_xgb_model: Optional[Any] = None,
+    intermediate_lr_pipeline: Optional[Any] = None,
+    intermediate_xgb_model: Optional[Any] = None,
 ) -> Dict[str, Any]:
     """
     Execute full end-to-end hallucination risk estimation for a single prompt.
     Includes comprehensive 15-stage timing instrumentation and selective evidence execution.
 
-    Parameters:
-        prompt: User query (must be non-empty string).
-        context: Optional reference context passage.
-        device: Target execution device.
-        causal_model, tokenizer, embedding_model, nli_model, nli_label_indices,
-        lr_pipeline, xgb_model: Optional pre-loaded models to bypass repeated loading.
-        is_evidence_mode: Explicit flag controlling whether evidence analysis runs. If None,
-                          runs if clean context is present (for backwards test compatibility).
-
-    Returns:
-        Structured result dictionary containing generated responses, signal breakdown,
-        the 19-feature vector, predicted hallucination risks, and stage_latencies_ms.
+    Supports three detector modes:
+      - 'standard': Universal Core (19 features)
+      - 'intermediate': Intermediate Probing (40 features)
+      - 'both': Runs both Universal Core (19F) and Intermediate Probing (40F) in one shared pass.
     """
     clean_prompt = str(prompt).strip()
     if not clean_prompt:
         raise ValueError("Prompt must be a non-empty string.")
 
     clean_context = str(context).strip() if context is not None and str(context).strip() else None
+
+    if detector_mode is not None:
+        resolved_mode = str(detector_mode).strip().lower()
+        if resolved_mode not in ("standard", "intermediate", "both"):
+            resolved_mode = "intermediate" if use_intermediate_probing else "standard"
+    else:
+        resolved_mode = "intermediate" if use_intermediate_probing else "standard"
+
+    use_inter = resolved_mode in ("intermediate", "both")
 
     # Defensive unpacking if models passed as tuples
     if isinstance(lr_pipeline, (tuple, list)) and len(lr_pipeline) == 2:
@@ -1191,11 +1190,31 @@ def run_live_inference(
 
     # Stage 1: model loading (loading or resolving from memory cache)
     t0_s1 = time.perf_counter()
-    if use_intermediate_probing and (lr_pipeline is None or xgb_model is None or probe_bundle is None):
-        inter_lr, inter_xgb, inter_bundle = get_intermediate_classifiers(model_id=model_id)
-        lr_pipeline = lr_pipeline or inter_lr
-        xgb_model = xgb_model or inter_xgb
-        probe_bundle = probe_bundle or inter_bundle
+    if use_inter:
+        inter_lr_resolved = intermediate_lr_pipeline or (lr_pipeline if resolved_mode == "intermediate" else None)
+        inter_xgb_resolved = intermediate_xgb_model or (xgb_model if resolved_mode == "intermediate" else None)
+        if inter_lr_resolved is None or inter_xgb_resolved is None or probe_bundle is None:
+            inter_lr, inter_xgb, inter_bundle = get_intermediate_classifiers(model_id=model_id)
+            inter_lr_resolved = inter_lr_resolved or inter_lr
+            inter_xgb_resolved = inter_xgb_resolved or inter_xgb
+            probe_bundle = probe_bundle or inter_bundle
+        if resolved_mode == "intermediate":
+            lr_pipeline = lr_pipeline or inter_lr_resolved
+            xgb_model = xgb_model or inter_xgb_resolved
+    else:
+        inter_lr_resolved = None
+        inter_xgb_resolved = None
+
+    std_lr_resolved = standard_lr_pipeline or (lr_pipeline if resolved_mode == "standard" else None)
+    std_xgb_resolved = standard_xgb_model or (xgb_model if resolved_mode == "standard" else None)
+    if resolved_mode == "both" and (std_lr_resolved is None or std_xgb_resolved is None):
+        disk_std_lr, disk_std_xgb = get_trained_classifiers(model_id=model_id)
+        std_lr_resolved = std_lr_resolved or disk_std_lr
+        std_xgb_resolved = std_xgb_resolved or disk_std_xgb
+
+    if resolved_mode == "both":
+        lr_pipeline = lr_pipeline or inter_lr_resolved
+        xgb_model = xgb_model or inter_xgb_resolved
 
     if (
         causal_model is None
@@ -1213,6 +1232,9 @@ def run_live_inference(
         nli_label_indices = nli_label_indices or models["nli_label_indices"]
         lr_pipeline = lr_pipeline or models["lr_pipeline"]
         xgb_model = xgb_model or models["xgb_model"]
+        if resolved_mode in ("standard", "both"):
+            std_lr_resolved = std_lr_resolved or models["lr_pipeline"]
+            std_xgb_resolved = std_xgb_resolved or models["xgb_model"]
         actual_device = models["device"]
     else:
         # Pre-loaded models were passed in. Detect actual device from causal_model parameters if available
@@ -1293,7 +1315,7 @@ def run_live_inference(
     )
     active_feature_columns = list(UNIVERSAL_CORE_FEATURES)
     intermediate_features: Dict[str, float] = {}
-    if use_intermediate_probing and probe_bundle is not None:
+    if use_inter and probe_bundle is not None:
         intermediate_features = extract_intermediate_live_features(
             model=causal_model,
             tokenizer=tokenizer,
@@ -1309,42 +1331,93 @@ def run_live_inference(
         scoring_vector = feature_vector
     t_stages["10. feature vector assembly"] = (time.perf_counter() - t0_s10) * 1000.0
 
-    # Stage 11: XGBoost prediction & Stage 12: Logistic Regression prediction
-    X_single = pd.DataFrame([[scoring_vector[f] for f in active_feature_columns]], columns=active_feature_columns)
+    # Stage 11: XGBoost prediction, Stage 12: Logistic Regression prediction, Stage 13: SHAP
+    dual_detector_results: Optional[Dict[str, Any]] = None
+    if resolved_mode == "both" and probe_bundle is not None:
+        t0_s11 = time.perf_counter()
+        X_std = pd.DataFrame([[feature_vector[f] for f in UNIVERSAL_CORE_FEATURES]], columns=list(UNIVERSAL_CORE_FEATURES))
+        X_int = pd.DataFrame([[scoring_vector[f] for f in active_feature_columns]], columns=active_feature_columns)
+        std_xgb_prob = _predict_single_probability(std_xgb_resolved, X_std)
+        inter_xgb_prob = _predict_single_probability(inter_xgb_resolved, X_int)
+        xgb_prob = (std_xgb_prob + inter_xgb_prob) / 2.0
+        t_stages["11. XGBoost prediction"] = (time.perf_counter() - t0_s11) * 1000.0
 
-    # 11. XGBoost prediction
-    t0_s11 = time.perf_counter()
-    if hasattr(xgb_model, "predict_proba"):
-        xgb_prob = float(xgb_model.predict_proba(X_single)[0, 1])
-    elif hasattr(xgb_model, "predict"):
-        xgb_prob = float(xgb_model.predict(X_single)[0])
+        t0_s12 = time.perf_counter()
+        std_lr_prob = _predict_single_probability(std_lr_resolved, X_std)
+        inter_lr_prob = _predict_single_probability(inter_lr_resolved, X_int)
+        lr_prob = (std_lr_prob + inter_lr_prob) / 2.0
+        combined_prob = (xgb_prob + lr_prob) / 2.0
+        risk_level = format_risk_level(combined_prob)
+        t_stages["12. Logistic Regression prediction"] = (time.perf_counter() - t0_s12) * 1000.0
+
+        t0_s13 = time.perf_counter()
+        std_contribs = compute_feature_contributions(
+            feature_vector=feature_vector,
+            xgb_model=std_xgb_resolved,
+            lr_pipeline=std_lr_resolved,
+            top_k=6,
+            feature_names=list(UNIVERSAL_CORE_FEATURES),
+        )
+        inter_contribs = compute_feature_contributions(
+            feature_vector=scoring_vector,
+            xgb_model=inter_xgb_resolved,
+            lr_pipeline=inter_lr_resolved,
+            top_k=6,
+            feature_names=active_feature_columns,
+        )
+        feature_contributions = inter_contribs
+        t_stages["13. SHAP/XGBoost feature contributions"] = (time.perf_counter() - t0_s13) * 1000.0
+
+        std_comb_prob = (std_xgb_prob + std_lr_prob) / 2.0
+        inter_comb_prob = (inter_xgb_prob + inter_lr_prob) / 2.0
+        dual_detector_results = {
+            "standard": {
+                "slug": "standard",
+                "label": "Universal Core (19F)",
+                "feature_count": len(UNIVERSAL_CORE_FEATURES),
+                "xgb_probability": std_xgb_prob,
+                "lr_probability": std_lr_prob,
+                "combined_probability": std_comb_prob,
+                "risk_level": format_risk_level(std_comb_prob),
+                "feature_contributions": std_contribs,
+                "shap_base_value": std_contribs[0].get("base_value", 0.0) if std_contribs else 0.0,
+            },
+            "intermediate": {
+                "slug": "intermediate",
+                "label": "Intermediate Probing (40F)",
+                "feature_count": len(active_feature_columns),
+                "xgb_probability": inter_xgb_prob,
+                "lr_probability": inter_lr_prob,
+                "combined_probability": inter_comb_prob,
+                "risk_level": format_risk_level(inter_comb_prob),
+                "feature_contributions": inter_contribs,
+                "shap_base_value": inter_contribs[0].get("base_value", 0.0) if inter_contribs else 0.0,
+            },
+        }
     else:
-        raise AttributeError(f"Classifier {type(xgb_model)} has neither 'predict_proba' nor 'predict'.")
-    xgb_prob = max(0.0, min(1.0, xgb_prob))
-    t_stages["11. XGBoost prediction"] = (time.perf_counter() - t0_s11) * 1000.0
+        X_single = pd.DataFrame([[scoring_vector[f] for f in active_feature_columns]], columns=active_feature_columns)
 
-    # 12. Logistic Regression prediction
-    t0_s12 = time.perf_counter()
-    if hasattr(lr_pipeline, "predict_proba"):
-        lr_prob = float(lr_pipeline.predict_proba(X_single)[0, 1])
-    elif hasattr(lr_pipeline, "predict"):
-        lr_prob = float(lr_pipeline.predict(X_single)[0])
-    else:
-        raise AttributeError(f"Classifier {type(lr_pipeline)} has neither 'predict_proba' nor 'predict'.")
-    lr_prob = max(0.0, min(1.0, lr_prob))
-    risk_level = format_risk_level(xgb_prob)
-    t_stages["12. Logistic Regression prediction"] = (time.perf_counter() - t0_s12) * 1000.0
+        # 11. XGBoost prediction
+        t0_s11 = time.perf_counter()
+        xgb_prob = _predict_single_probability(xgb_model, X_single)
+        t_stages["11. XGBoost prediction"] = (time.perf_counter() - t0_s11) * 1000.0
 
-    # Stage 13: SHAP/XGBoost feature contributions
-    t0_s13 = time.perf_counter()
-    feature_contributions = compute_feature_contributions(
-        feature_vector=scoring_vector,
-        xgb_model=xgb_model,
-        lr_pipeline=lr_pipeline,
-        top_k=6,
-        feature_names=active_feature_columns,
-    )
-    t_stages["13. SHAP/XGBoost feature contributions"] = (time.perf_counter() - t0_s13) * 1000.0
+        # 12. Logistic Regression prediction
+        t0_s12 = time.perf_counter()
+        lr_prob = _predict_single_probability(lr_pipeline, X_single)
+        risk_level = format_risk_level(xgb_prob)
+        t_stages["12. Logistic Regression prediction"] = (time.perf_counter() - t0_s12) * 1000.0
+
+        # Stage 13: SHAP/XGBoost feature contributions
+        t0_s13 = time.perf_counter()
+        feature_contributions = compute_feature_contributions(
+            feature_vector=scoring_vector,
+            xgb_model=xgb_model,
+            lr_pipeline=lr_pipeline,
+            top_k=6,
+            feature_names=active_feature_columns,
+        )
+        t_stages["13. SHAP/XGBoost feature contributions"] = (time.perf_counter() - t0_s13) * 1000.0
 
     # Stage 14: evidence analysis
     t0_s14 = time.perf_counter()
@@ -1395,6 +1468,12 @@ def run_live_inference(
 
     logger.info("Live inference stage latencies: %s (Total: %.2f ms)", t_stages, total_latency_ms)
 
+    resolved_probing_mode = (
+        resolved_mode
+        if (use_inter and probe_bundle is not None)
+        else "standard"
+    )
+
     return {
         "prompt": clean_prompt,
         "context": clean_context,
@@ -1415,8 +1494,9 @@ def run_live_inference(
         "nli_features": nli_features,
         "nli_scores": nli_features,
         "feature_vector": feature_vector,
-        "probing_mode": "intermediate" if (use_intermediate_probing and probe_bundle is not None) else "standard",
+        "probing_mode": resolved_probing_mode,
         "intermediate_features": intermediate_features,
+        "dual_detector_results": dual_detector_results,
         "predicted_risk_xgb": xgb_prob,
         "predicted_risk_lr": lr_prob,
         "predicted_risk_combined": (xgb_prob + lr_prob) / 2.0,
